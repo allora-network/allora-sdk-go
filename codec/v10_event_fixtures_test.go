@@ -144,18 +144,28 @@ func emittedEventFixtures() []emittedEventFixture {
 			expected: &emissionsv10.EventRewardPayoutFailed{TopicId: 30, Nonce: 110, Address: "unpaid-reputer", ActorType: emissionsv10.ActorType_ACTOR_TYPE_REPUTER, Amount: dec("22.000000000000000003"), Reason: emissionsv10.RewardPayoutFailureReason_REWARD_PAYOUT_FAILURE_REASON_ACCOUNT_SEND},
 		},
 		{
-			name: "EventTopicRewardForfeitedNoRewardNonce",
+			name:    "EventTopicRewardForfeited",
+			variant: ".NoRewardNonce",
 			emit: func(ctx context.Context) {
-				emissionsv10.EmitNewTopicRewardForfeitedNoRewardNonceEvent(ctx, 31, 111, cosmosmath.NewInt(31001))
+				emissionsv10.EmitNewTopicRewardForfeitedEvent(ctx, 31, 111, emissionsv10.TopicRewardForfeitReason_TOPIC_REWARD_FORFEIT_REASON_NO_REWARD_NONCE, 0, cosmosmath.NewInt(31001))
 			},
-			expected: &emissionsv10.EventTopicRewardForfeitedNoRewardNonce{TopicId: 31, Epoch: 111, Amount: cosmosmath.NewInt(31001)},
+			expected: &emissionsv10.EventTopicRewardForfeited{TopicId: 31, Epoch: 111, Reason: emissionsv10.TopicRewardForfeitReason_TOPIC_REWARD_FORFEIT_REASON_NO_REWARD_NONCE, Amount: cosmosmath.NewInt(31001)},
 		},
 		{
-			name: "EventTopicRewardForfeitedDistributionFailed",
+			name:    "EventTopicRewardForfeited",
+			variant: ".DistributionFailed",
 			emit: func(ctx context.Context) {
-				emissionsv10.EmitNewTopicRewardForfeitedDistributionFailedEvent(ctx, 32, 112, 113, cosmosmath.NewInt(32002))
+				emissionsv10.EmitNewTopicRewardForfeitedEvent(ctx, 32, 112, emissionsv10.TopicRewardForfeitReason_TOPIC_REWARD_FORFEIT_REASON_DISTRIBUTION_FAILED, 113, cosmosmath.NewInt(32002))
 			},
-			expected: &emissionsv10.EventTopicRewardForfeitedDistributionFailed{TopicId: 32, Epoch: 112, RewardNonce: 113, Amount: cosmosmath.NewInt(32002)},
+			expected: &emissionsv10.EventTopicRewardForfeited{TopicId: 32, Epoch: 112, Reason: emissionsv10.TopicRewardForfeitReason_TOPIC_REWARD_FORFEIT_REASON_DISTRIBUTION_FAILED, RewardNonce: 113, Amount: cosmosmath.NewInt(32002)},
+		},
+		{
+			name:    "EventTopicRewardForfeited",
+			variant: ".NonceReadFailed",
+			emit: func(ctx context.Context) {
+				emissionsv10.EmitNewTopicRewardForfeitedEvent(ctx, 65, 144, emissionsv10.TopicRewardForfeitReason_TOPIC_REWARD_FORFEIT_REASON_NONCE_READ_FAILED, 0, cosmosmath.NewInt(65001))
+			},
+			expected: &emissionsv10.EventTopicRewardForfeited{TopicId: 65, Epoch: 144, Reason: emissionsv10.TopicRewardForfeitReason_TOPIC_REWARD_FORFEIT_REASON_NONCE_READ_FAILED, Amount: cosmosmath.NewInt(65001)},
 		},
 		{
 			name: "EventNonceExpired",

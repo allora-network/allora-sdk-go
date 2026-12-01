@@ -20,7 +20,9 @@ import (
 var updateEmittedEventFixtures = os.Getenv("UPDATE_EMITTED_EVENT_FIXTURES") == "1"
 
 type emittedEventFixture struct {
-	name         string
+	name string
+	// variant is the suffix that tells apart cases emitting the same event type.
+	variant      string
 	emit         func(context.Context)
 	expected     proto.Message
 	ignoreEvents []string
@@ -29,7 +31,7 @@ type emittedEventFixture struct {
 func TestCodecDecodesEmittedV10Events(t *testing.T) {
 	cdc := codec.NewCodec()
 	for _, tc := range emittedEventFixtures() {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name+tc.variant, func(t *testing.T) {
 			ctx := sdk.Context{}.WithEventManager(sdk.NewEventManager())
 			tc.emit(ctx)
 			events := ctx.EventManager().ABCIEvents()
@@ -41,7 +43,7 @@ func TestCodecDecodesEmittedV10Events(t *testing.T) {
 			require.Equal(t, "emissions.v10."+tc.name, event.Type)
 			require.True(t, cdc.IsTypedEvent(&event))
 
-			path := filepath.Join("testdata", "generated_v10", proto.MessageName(tc.expected)+".json")
+			path := filepath.Join("testdata", "generated_v10", proto.MessageName(tc.expected)+tc.variant+".json")
 			if updateEmittedEventFixtures {
 				writeEmittedEventFixture(t, path, event)
 			}
