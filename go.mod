@@ -13,7 +13,7 @@ require (
 	cosmossdk.io/x/evidence v0.1.1
 	cosmossdk.io/x/feegrant v0.1.1
 	cosmossdk.io/x/upgrade v0.1.4
-	github.com/allora-network/allora-chain v0.17.1-0.20261127111423-e416ee877074
+	github.com/allora-network/allora-chain v0.17.1-0.20261130224246-bbfcc977e1c6
 	github.com/brynbellomy/go-utils v0.0.0-20261027065848-feb02fda1ecd
 	github.com/cometbft/cometbft v0.38.26
 	github.com/cosmos/cosmos-sdk v0.50.15
