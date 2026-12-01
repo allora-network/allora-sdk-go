@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"strings"
 
 	"cosmossdk.io/x/feegrant"
 	upgradetypes "cosmossdk.io/x/upgrade/types"
@@ -143,10 +144,17 @@ var untypedDecodeEvents = map[string]struct{}{
 	"emissions.v9.EventValueBundle":                       {},
 }
 
-// attrKeyMode is appended by the chain to every BeginBlock/EndBlock event with
-// an unquoted value ("BeginBlock"/"EndBlock"). It is never a proto field and is
-// not valid JSON, so it is excluded from the decode input wherever it appears.
-const attrKeyMode = "mode"
+// cosmos-sdk adds framing attributes as raw strings rather than JSON values.
+// The typed decoder must exclude mode because its unquoted value is invalid
+// JSON; unknown attributes are otherwise ignored.
+const (
+	attrKeyMode     = "mode"
+	attrKeyMsgIndex = "msg_index"
+)
+
+func isFramingAttr(key string) bool {
+	return key == attrKeyMode || key == attrKeyMsgIndex
+}
 
 // IsTypedEvent reports whether the event can be decoded into its registered
 // proto message. Types in untypedDecodeEvents are registered but undecodable
@@ -225,15 +233,37 @@ func (c *Codec) ParseTypedEvent(event *abcitypes.Event) (proto.Message, error) {
 	return protoMsg, nil
 }
 
+// ParseUntypedEvent returns an event's attributes as a JSON object. Dotted
+// proto-message types keep valid JSON attribute values as raw JSON. Bare event
+// types and cosmos-sdk framing attributes keep their string representation.
 func (c *Codec) ParseUntypedEvent(event *abcitypes.Event) (json.RawMessage, error) {
-	attrMap := make(map[string]string)
-	for _, attr := range event.Attributes {
-		attrMap[attr.Key] = attr.Value
+	if !strings.Contains(event.Type, ".") {
+		attrMap := make(map[string]string, len(event.Attributes))
+		for _, attr := range event.Attributes {
+			attrMap[attr.Key] = attr.Value
+		}
+		attrBytes, err := json.Marshal(attrMap)
+		if err != nil {
+			return nil, err
+		}
+		return attrBytes, nil
 	}
 
+	attrMap := make(map[string]json.RawMessage, len(event.Attributes))
+	for _, attr := range event.Attributes {
+		if !isFramingAttr(attr.Key) && json.Valid([]byte(attr.Value)) {
+			attrMap[attr.Key] = json.RawMessage(attr.Value)
+			continue
+		}
+		value, err := json.Marshal(attr.Value)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to marshal attribute %q", attr.Key)
+		}
+		attrMap[attr.Key] = value
+	}
 	attrBytes, err := json.Marshal(attrMap)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "failed to marshal event attributes")
 	}
 	return attrBytes, nil
 }

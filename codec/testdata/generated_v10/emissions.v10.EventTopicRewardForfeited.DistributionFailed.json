@@ -1,6 +1,6 @@
 [
   {
-    "type": "emissions.v10.EventTopicRewardForfeitedDistributionFailed",
+    "type": "emissions.v10.EventTopicRewardForfeited",
     "attributes": [
       {
         "key": "amount",
@@ -10,6 +10,11 @@
       {
         "key": "epoch",
         "value": "\"112\"",
+        "index": false
+      },
+      {
+        "key": "reason",
+        "value": "\"TOPIC_REWARD_FORFEIT_REASON_DISTRIBUTION_FAILED\"",
         "index": false
       },
       {

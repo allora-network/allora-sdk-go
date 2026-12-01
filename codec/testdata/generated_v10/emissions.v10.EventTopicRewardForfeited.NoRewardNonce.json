@@ -1,6 +1,6 @@
 [
   {
-    "type": "emissions.v10.EventTopicRewardForfeitedNoRewardNonce",
+    "type": "emissions.v10.EventTopicRewardForfeited",
     "attributes": [
       {
         "key": "amount",
@@ -10,6 +10,16 @@
       {
         "key": "epoch",
         "value": "\"111\"",
+        "index": false
+      },
+      {
+        "key": "reason",
+        "value": "\"TOPIC_REWARD_FORFEIT_REASON_NO_REWARD_NONCE\"",
+        "index": false
+      },
+      {
+        "key": "reward_nonce",
+        "value": "\"0\"",
         "index": false
       },
       {

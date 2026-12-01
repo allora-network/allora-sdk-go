@@ -9,10 +9,11 @@ replace github.com/cosmos/cosmos-sdk => github.com/cosmos/cosmos-sdk v0.50.15
 replace github.com/cometbft/cometbft => github.com/cometbft/cometbft v0.38.26
 
 require (
+	cosmossdk.io/math v1.4.0
 	cosmossdk.io/x/evidence v0.1.1
 	cosmossdk.io/x/feegrant v0.1.1
 	cosmossdk.io/x/upgrade v0.1.4
-	github.com/allora-network/allora-chain v0.17.1-0.20261113151226-a67f2c37667c
+	github.com/allora-network/allora-chain v0.17.1-0.20261130224246-bbfcc977e1c6
 	github.com/brynbellomy/go-utils v0.0.0-20261027065848-feb02fda1ecd
 	github.com/cometbft/cometbft v0.38.26
 	github.com/cosmos/cosmos-sdk v0.50.15
@@ -36,7 +37,6 @@ require (
 	cosmossdk.io/depinject v1.1.0 // indirect
 	cosmossdk.io/errors v1.0.2 // indirect
 	cosmossdk.io/log v1.4.1 // indirect
-	cosmossdk.io/math v1.4.0 // indirect
 	cosmossdk.io/store v1.1.1 // indirect
 	cosmossdk.io/x/tx v0.13.8 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect

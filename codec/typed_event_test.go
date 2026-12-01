@@ -115,7 +115,7 @@ func TestIsTypedEvent_LegacyNestedArrayEventsAreUntyped(t *testing.T) {
 
 	raw, err := cdc.ParseUntypedEvent(&ev)
 	require.NoError(t, err)
-	var attrs map[string]string
+	var attrs map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(raw, &attrs))
 	require.Contains(t, attrs, "bundle")
 
@@ -143,7 +143,7 @@ func TestIsTypedEvent_LegacyReputerPayloadIsUntyped(t *testing.T) {
 
 	raw, err := cdc.ParseUntypedEvent(&ev)
 	require.NoError(t, err)
-	var attrs map[string]string
+	var attrs map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(raw, &attrs))
 	require.Contains(t, attrs, "bundle")
 	require.Contains(t, attrs, "reputer")
@@ -152,9 +152,13 @@ func TestIsTypedEvent_LegacyReputerPayloadIsUntyped(t *testing.T) {
 	var bundle struct {
 		OneOutInfererForecasterValues [][]string `json:"one_out_inferer_forecaster_values"`
 	}
-	require.NoError(t, json.Unmarshal([]byte(attrs["bundle"]), &bundle))
+	require.NoError(t, json.Unmarshal(attrs["bundle"], &bundle))
 	require.NotEmpty(t, bundle.OneOutInfererForecasterValues, "fixture must carry the nested array that breaks protojson")
 	require.NotEmpty(t, bundle.OneOutInfererForecasterValues[0])
+
+	var msgIndex string
+	require.NoError(t, json.Unmarshal(attrs["msg_index"], &msgIndex))
+	require.NotEmpty(t, msgIndex)
 }
 
 // The current (gogo) EventNetworkLossSet decodes its nested DecArray through
