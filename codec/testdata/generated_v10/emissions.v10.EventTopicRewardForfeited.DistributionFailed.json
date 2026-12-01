@@ -1,0 +1,32 @@
+[
+  {
+    "type": "emissions.v10.EventTopicRewardForfeited",
+    "attributes": [
+      {
+        "key": "amount",
+        "value": "\"32002\"",
+        "index": false
+      },
+      {
+        "key": "epoch",
+        "value": "\"112\"",
+        "index": false
+      },
+      {
+        "key": "reason",
+        "value": "\"TOPIC_REWARD_FORFEIT_REASON_DISTRIBUTION_FAILED\"",
+        "index": false
+      },
+      {
+        "key": "reward_nonce",
+        "value": "\"113\"",
+        "index": false
+      },
+      {
+        "key": "topic_id",
+        "value": "\"32\"",
+        "index": false
+      }
+    ]
+  }
+]
