@@ -234,9 +234,9 @@ return other error types.
 |--------|------------|
 | 402 | `allora.ErrInsufficientBalance` |
 | 404 from `GetNetworkInference` / `GetHistoricalInferences` with body `code` `topic_not_found` | `allora.ErrTopicNotFound` |
-| 429 | `allora.ErrRateLimited`; `*allora.RateLimitError` has `RetryAfter` (from the `Retry-After` header, else the body's `retry_after`) |
-| 401, 404 from `GetTopics`, 404 without `code` or with any other `code`, others | `*allora.APIError` only (check `StatusCode` and `Code`) |
-| other | `*allora.APIError` only |
+| 429 | `allora.ErrRateLimited`; `*allora.RateLimitError` has `RetryAfter` (valid `Retry-After` header including `0` or HTTP-date, else body `retry_after`) |
+| 401, 404 from `GetTopics`, 404 without `code` or with any other `code` | `*allora.APIError` (no gateway sentinel; `go-utils/errors` status kinds such as `errors.ErrUnauthorized` and `errors.ErrNotFound` still match with `errors.Is`) |
+| other | `*allora.APIError` (no gateway sentinel; matching `go-utils/errors` status kinds still apply) |
 
 ```go
 _, err := client.GetHistoricalInferences(ctx, 72, allora.HistoricalInferencesQuery{})
