@@ -137,7 +137,11 @@ config.Endpoints = []allora.EndpointConfig{
 
 ## Forge HTTP Client (Gateway + Market Data)
 
-`NewAPIClient` talks to Forge with your API key:
+`NewAPIClient` talks to Forge with your API key. The key is required: the SDK
+has no built-in or shared default key, and `NewAPIClient` returns an error when
+the key is empty. Get your own free key at https://developer.allora.network.
+
+It talks to two services:
 
 1. **API Gateway** — topics + network inferences (`Authorization: Bearer …`)
 2. **Forge Data / Atlas** — datasets + OHLCV candles (`X-API-Key: …`)

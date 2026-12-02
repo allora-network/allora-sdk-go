@@ -30,8 +30,11 @@ func testClient(t *testing.T, gatewayURL, dataURL string, opts ...APIClientOptio
 }
 
 func TestNewAPIClientDefaultsAndOverrides(t *testing.T) {
-	_, err := NewAPIClient("")
-	require.Error(t, err)
+	// No built-in fallback key: an empty or blank key is rejected outright.
+	for _, key := range []string{"", "   ", "\t\n"} {
+		_, err := NewAPIClient(key)
+		require.Error(t, err, "key %q", key)
+	}
 
 	// Prefix is no longer validated client-side; server decides.
 	client, err := NewAPIClient("UP-deadbeef")
