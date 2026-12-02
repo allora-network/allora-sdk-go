@@ -139,7 +139,8 @@ config.Endpoints = []allora.EndpointConfig{
 
 `NewAPIClient` talks to Forge with your API key:
 
-1. **API Gateway** — topics + network inferences (`Authorization: Bearer …`)
+1. **API Gateway** — topics, latest network inferences and inference history
+   (`Authorization: Bearer …`)
 2. **Forge Data / Atlas** — datasets + OHLCV candles (`X-API-Key: …`)
 
 **Breaking vs previous SDK:** response types are the native Forge/Atlas shapes
@@ -183,6 +184,23 @@ if err != nil {
 }
 _ = ni.NetworkInferenceNormalized
 
+// Inference history, newest first, one page per call. Needs a minimum
+// account balance; below it the error matches allora.ErrInsufficientBalance.
+q := allora.HistoricalInferencesQuery{Limit: 500}
+for {
+    page, err := client.GetHistoricalInferences(ctx, 72, q)
+    if err != nil {
+        log.Fatal(err)
+    }
+    for _, row := range page.Inferences {
+        _ = row.CombinedValue // []string, one per page.Metadata.LabelNames
+    }
+    if page.Pagination.NextCursor == nil {
+        break
+    }
+    q.Cursor = *page.Pagination.NextCursor
+}
+
 for candles, err := range client.IterCandles(ctx, allora.CandleQuery{
     Ticker: "btcusd",
     Start:  time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
@@ -201,6 +219,36 @@ Also on `*apiClient`: `GetCandles`, `ListDatasets`, `FindDatasetsByTicker`.
 
 - Upshot `/v2` is removed; candles come from Atlas
 - Topic / inference / candle fields match the Forge gateway and Atlas wire formats
+- `GetNetworkInference` returns unsigned inferences only. The `WithEVMChainID` /
+  `WithEVMChainIDSlug` options and the signature fields on `NetworkInference`
+  were removed.
+
+### Gateway errors
+
+Gateway methods return errors you can test with `errors.Is` / `errors.As`.
+`*allora.APIError` (status, message, body) is always reachable with `errors.As`.
+
+| Status | Match with |
+|--------|------------|
+| 401 | `allora.ErrUnauthorized` |
+| 402 | `allora.ErrInsufficientBalance` |
+| 404 | `allora.ErrTopicNotFound` |
+| 429 | `allora.ErrRateLimited`; `*allora.RateLimitError` has `RetryAfter` |
+| other | `*allora.APIError` only |
+
+```go
+_, err := client.GetHistoricalInferences(ctx, 72, allora.HistoricalInferencesQuery{})
+var rl *allora.RateLimitError
+switch {
+case errors.Is(err, allora.ErrInsufficientBalance):
+    // top up the account
+case errors.As(err, &rl):
+    time.Sleep(rl.RetryAfter)
+}
+```
+
+`WithDefaultBackoff` / `WithBackoff` retry only 408, 429 and 5xx responses on
+GET requests. 401, 402 and 404 are never retried.
 
 ## API Reference
 

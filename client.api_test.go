@@ -316,10 +316,7 @@ func TestGetNetworkInferenceParsesFlatGatewayJSON(t *testing.T) {
 			"timestamp_ms":                 1784025644244,
 			"network_inference":            "66781380725120668592",
 			"network_inference_normalized": "0.00006678",
-			"signature":                    "0xabc",
-			"evm_chain_id":                 8453,
-			"consumer_address":             "0xconsumer",
-			"vector_signature":             "0xvec",
+			"signature":                    "",
 			"cached_at":                    "2026-07-14T10:40:45Z",
 			"is_stale":                     false,
 		})
@@ -328,12 +325,11 @@ func TestGetNetworkInferenceParsesFlatGatewayJSON(t *testing.T) {
 
 	client := testClient(t, srv.URL, "http://data.example/api")
 
-	ni, err := client.GetNetworkInference(context.Background(), 72, WithEVMChainID(8453))
+	ni, err := client.GetNetworkInference(context.Background(), 72)
 	require.NoError(t, err)
-	require.Equal(t, "evm_chain_id=8453", sawQuery)
+	require.Empty(t, sawQuery, "unsigned inference sends no query params")
 	require.Equal(t, int64(72), ni.TopicID)
-	require.Equal(t, "0xabc", ni.Signature)
-	require.Equal(t, uint64(8453), ni.EVMChainID)
+	require.Equal(t, "66781380725120668592", ni.NetworkInference)
 	require.WithinDuration(t, time.Date(2026, 7, 14, 10, 40, 45, 0, time.UTC), ni.CachedAt.UTC(), time.Second)
 }
 
@@ -352,8 +348,148 @@ func TestGetNetworkInferenceMapsHTTPErrors(t *testing.T) {
 	require.ErrorAs(t, err, &apiErr)
 	require.Equal(t, http.StatusPaymentRequired, apiErr.StatusCode)
 	require.True(t, strings.Contains(apiErr.Error(), "insufficient balance"))
+	require.ErrorIs(t, err, ErrInsufficientBalance)
 	require.Equal(t, errors.FaultCaller, errors.GetFault(err))
 	require.False(t, errors.IsRetryable(err))
+}
+
+func TestGatewayStatusErrorMapping(t *testing.T) {
+	sentinels := []error{ErrUnauthorized, ErrInsufficientBalance, ErrTopicNotFound, ErrRateLimited}
+	cases := []struct {
+		status    int
+		body      string
+		want      error // nil: plain *APIError, no sentinel
+		retryable bool
+	}{
+		{http.StatusUnauthorized, `{"error":"missing or invalid api key"}`, ErrUnauthorized, false},
+		{http.StatusPaymentRequired, `{"error":"insufficient balance for historical access"}`, ErrInsufficientBalance, false},
+		{http.StatusNotFound, `{"error":"topic not found"}`, ErrTopicNotFound, false},
+		{http.StatusTooManyRequests, `{"error":"rate limit exceeded","retry_after":7}`, ErrRateLimited, true},
+		{http.StatusBadRequest, `{"error":"limit must be a positive integer"}`, nil, false},
+		{http.StatusForbidden, `{"error":"forbidden"}`, nil, false},
+		{http.StatusServiceUnavailable, `{"error":"inference cache not ready"}`, nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "7")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			client := testClient(t, srv.URL, "http://data.example/api")
+			_, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{})
+			require.Error(t, err)
+
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, tc.status, apiErr.StatusCode)
+			require.Equal(t, tc.retryable, errors.IsRetryable(err))
+			for _, s := range sentinels {
+				require.Equal(t, s == tc.want, errors.Is(err, s), "errors.Is(err, %v)", s)
+			}
+
+			var rlErr *RateLimitError
+			if tc.status == http.StatusTooManyRequests {
+				require.ErrorAs(t, err, &rlErr)
+				require.Equal(t, 7*time.Second, rlErr.RetryAfter)
+			} else {
+				require.False(t, errors.As(err, &rlErr))
+			}
+		})
+	}
+}
+
+func TestDataAPIErrorsCarryNoGatewaySentinels(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"detail":"Not found."}`))
+	}))
+	defer srv.Close()
+
+	client := testClient(t, "http://gateway.example", srv.URL+"/api")
+	_, err := client.ListDatasets(context.Background())
+	require.Error(t, err)
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+	require.NotErrorIs(t, err, ErrTopicNotFound)
+	require.ErrorIs(t, err, errors.ErrNotFound)
+}
+
+func TestGetHistoricalInferences(t *testing.T) {
+	var sawQueries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/testnet/historical/inference/42", r.URL.Path)
+		require.Equal(t, "Bearer forge_sk_test", r.Header.Get("Authorization"))
+		sawQueries = append(sawQueries, r.URL.RawQuery)
+
+		next := any("4410")
+		if r.URL.Query().Get("cursor") != "" {
+			next = nil
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"metadata": map[string]any{
+				"network":           "testnet",
+				"topic_id":          42,
+				"label_names":       []string{"y"},
+				"outlier_resistant": true,
+			},
+			"inferences": []map[string]any{
+				{
+					"timestamp_utc":  "2026-11-30T12:00:00.123456Z",
+					"height_tx":      5123,
+					"nonce":          4410,
+					"combined_value": []string{"97123.45"},
+					"naive_value":    []string{"97000.01"},
+				},
+			},
+			"pagination": map[string]any{
+				"limit":         1,
+				"next_cursor":   next,
+				"rows_returned": 1,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := testClient(t, srv.URL, "http://data.example/api")
+
+	page, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{Limit: 1})
+	require.NoError(t, err)
+	require.Equal(t, "testnet", page.Metadata.Network)
+	require.Equal(t, int64(42), page.Metadata.TopicID)
+	require.Equal(t, []string{"y"}, page.Metadata.LabelNames)
+	require.True(t, page.Metadata.OutlierResistant)
+	require.Len(t, page.Inferences, 1)
+	row := page.Inferences[0]
+	require.Equal(t, time.Date(2026, 11, 30, 12, 0, 0, 123456000, time.UTC), row.TimestampUTC.UTC())
+	require.Equal(t, int64(5123), row.HeightTx)
+	require.Equal(t, int64(4410), row.Nonce)
+	require.Equal(t, []string{"97123.45"}, row.CombinedValue)
+	require.Equal(t, []string{"97000.01"}, row.NaiveValue)
+	require.Equal(t, 1, page.Pagination.Limit)
+	require.Equal(t, 1, page.Pagination.RowsReturned)
+	require.NotNil(t, page.Pagination.NextCursor)
+
+	page, err = client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{
+		Limit:  1,
+		Cursor: *page.Pagination.NextCursor,
+	})
+	require.NoError(t, err)
+	require.Nil(t, page.Pagination.NextCursor)
+
+	_, err = client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{})
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"limit=1", "cursor=4410&limit=1", ""}, sawQueries)
+
+	_, err = client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{Limit: -1})
+	require.Error(t, err)
+	require.Len(t, sawQueries, 3, "a negative limit is rejected before any request")
 }
 
 func TestIterCandlesNativeShape(t *testing.T) {

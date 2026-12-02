@@ -40,7 +40,8 @@ const (
 type APIClient interface {
 	GetTopics() iter.Seq2[*Topic, error]
 	GetTopic(topicID uint64) (*Topic, error)
-	GetNetworkInference(ctx context.Context, topicID uint64, opts ...InferenceOption) (*NetworkInference, error)
+	GetNetworkInference(ctx context.Context, topicID uint64) (*NetworkInference, error)
+	GetHistoricalInferences(ctx context.Context, topicID uint64, q HistoricalInferencesQuery) (*HistoricalInferences, error)
 	IterCandles(ctx context.Context, q CandleQuery) iter.Seq2[[]Candle, error]
 }
 
@@ -214,10 +215,17 @@ func WithLogger(logger zerolog.Logger) APIClientOption {
 }
 
 // APIError is a non-2xx HTTP response from Forge Gateway or Atlas.
+//
+// For gateway responses, an APIError also matches one of the status sentinels
+// under errors.Is: 401 ErrUnauthorized, 402 ErrInsufficientBalance,
+// 404 ErrTopicNotFound, 429 ErrRateLimited. A 429 is returned as a
+// *RateLimitError, which wraps the *APIError.
 type APIError struct {
 	StatusCode int
 	Message    string
 	Body       string
+
+	sentinel error // status sentinel matched by errors.Is, or nil
 }
 
 func (e *APIError) Error() string {
@@ -227,8 +235,58 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("API error: status=%d", e.StatusCode)
 }
 
-// ErrTopicNotFound is returned by GetTopic when the id is absent from the catalog.
-var ErrTopicNotFound = errors.Sentinel("topic not found", errors.ErrNotFound)
+// Unwrap exposes the status sentinel so errors.Is(err, ErrInsufficientBalance)
+// and the others work through *APIError.
+func (e *APIError) Unwrap() error { return e.sentinel }
+
+// RateLimitError is a gateway 429. RetryAfter is the server's Retry-After
+// header, or zero when the header is missing or cannot be parsed. It matches
+// ErrRateLimited under errors.Is, and errors.As still finds the *APIError.
+type RateLimitError struct {
+	*APIError
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("%s retry_after=%s", e.APIError.Error(), e.RetryAfter)
+}
+
+// Unwrap returns the underlying *APIError.
+func (e *RateLimitError) Unwrap() error { return e.APIError }
+
+var (
+	// ErrUnauthorized matches gateway 401 responses (missing, invalid or revoked API key).
+	ErrUnauthorized = errors.Sentinel("unauthorized", errors.ErrUnauthorized)
+
+	// ErrInsufficientBalance matches gateway 402 responses: the account balance
+	// is too low for the call (for historical inference, below the minimum
+	// balance; for latest inference, below the per-call price or spend limit).
+	ErrInsufficientBalance = errors.Sentinel("insufficient balance")
+
+	// ErrTopicNotFound is returned by GetTopic when the id is absent from the
+	// catalog, and matches gateway 404 responses.
+	ErrTopicNotFound = errors.Sentinel("topic not found", errors.ErrNotFound)
+
+	// ErrRateLimited matches gateway 429 responses. Use errors.As with a
+	// *RateLimitError to read Retry-After.
+	ErrRateLimited = errors.Sentinel("rate limited", errors.ErrTooManyRequests)
+)
+
+// gatewayStatusSentinel returns the sentinel a gateway status maps to, or nil.
+func gatewayStatusSentinel(code int) error {
+	switch code {
+	case http.StatusUnauthorized:
+		return ErrUnauthorized
+	case http.StatusPaymentRequired:
+		return ErrInsufficientBalance
+	case http.StatusNotFound:
+		return ErrTopicNotFound
+	case http.StatusTooManyRequests:
+		return ErrRateLimited
+	default:
+		return nil
+	}
+}
 
 // ErrDatasetNotFound is returned when a ticker/dataset cannot be resolved in Atlas.
 var ErrDatasetNotFound = errors.Sentinel("dataset not found", errors.ErrNotFound)
@@ -338,6 +396,17 @@ func (c *apiClient) doJSONWithAuth(
 			Message:    ge.Error,
 			Body:       string(body),
 		}
+		// Status sentinels describe gateway routes; Atlas errors stay plain.
+		var httpErr error = apiErr
+		if style == authGatewayBearer {
+			apiErr.sentinel = gatewayStatusSentinel(resp.StatusCode)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				httpErr = &RateLimitError{
+					APIError:   apiErr,
+					RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+				}
+			}
+		}
 		// Debug: callers / higher methods may log the returned error at Error.
 		c.logger.Debug().
 			Err(apiErr).
@@ -358,7 +427,7 @@ func (c *apiClient) doJSONWithAuth(
 		}
 		kind := httpStatusKind(resp.StatusCode)
 		return errors.Wrap(
-			apiErr,
+			httpErr,
 			"forge api request failed",
 			kind, errors.StatusCode(resp.StatusCode), fault, retry,
 			"endpoint", endpoint, "method", methodName,

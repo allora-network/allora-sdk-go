@@ -12,27 +12,6 @@ import (
 	"github.com/brynbellomy/go-utils/errors"
 )
 
-type inferenceOptions struct {
-	evmChainID string
-}
-
-// InferenceOption configures GetNetworkInference (e.g. optional consumer signatures).
-type InferenceOption func(*inferenceOptions)
-
-// WithEVMChainID requests AlloraConsumer signatures for the given EVM chain id.
-func WithEVMChainID(chainID uint64) InferenceOption {
-	return func(o *inferenceOptions) {
-		o.evmChainID = strconv.FormatUint(chainID, 10)
-	}
-}
-
-// WithEVMChainIDSlug requests signatures using a configured chain slug (e.g. "base").
-func WithEVMChainIDSlug(slug string) InferenceOption {
-	return func(o *inferenceOptions) {
-		o.evmChainID = strings.TrimSpace(slug)
-	}
-}
-
 // LabeledValue is one label entry in a network-inference bundle.
 type LabeledValue struct {
 	LabelName string `json:"label_name"`
@@ -68,16 +47,10 @@ type NetworkInference struct {
 	NetworkInferenceNormalized              string            `json:"network_inference_normalized"`
 	TokenDecimals                           int               `json:"token_decimals"`
 	Timestamp                               int64             `json:"timestamp"`
-	Signature                               string            `json:"signature"`
 	ConfidenceIntervalPercentiles           []string          `json:"confidence_interval_percentiles"`
 	ConfidenceIntervalPercentilesNormalized []string          `json:"confidence_interval_percentiles_normalized"`
 	ConfidenceIntervalValues                []string          `json:"confidence_interval_values"`
 	ConfidenceIntervalValuesNormalized      []string          `json:"confidence_interval_values_normalized"`
-	EVMChainID                              uint64            `json:"evm_chain_id,omitempty"`
-	ConsumerAddress                         string            `json:"consumer_address,omitempty"`
-	VectorSignature                         string            `json:"vector_signature,omitempty"`
-	VectorSignaturePublic                   string            `json:"vector_signature_public,omitempty"`
-	SignatureExtraData                      string            `json:"signature_extra_data,omitempty"`
 }
 
 type gatewayTopicsResponse struct {
@@ -158,20 +131,10 @@ func (c *apiClient) fetchTopics(ctx context.Context) ([]Topic, error) {
 	return resp.Topics, nil
 }
 
-// GetNetworkInference returns the full Forge gateway inference payload.
-func (c *apiClient) GetNetworkInference(ctx context.Context, topicID uint64, opts ...InferenceOption) (*NetworkInference, error) {
-	options := &inferenceOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	query := map[string]string{}
-	if options.evmChainID != "" {
-		query["evm_chain_id"] = options.evmChainID
-	}
-
+// GetNetworkInference returns the latest network inference for topicID.
+func (c *apiClient) GetNetworkInference(ctx context.Context, topicID uint64) (*NetworkInference, error) {
 	path := fmt.Sprintf("%s/inference/%d", c.network, topicID)
-	reqURL, err := c.gatewayURL(path, query)
+	reqURL, err := c.gatewayURL(path, nil)
 	if err != nil {
 		return nil, errors.WithMessage(err, "could not parse url")
 	}
@@ -181,4 +144,84 @@ func (c *apiClient) GetNetworkInference(ctx context.Context, topicID uint64, opt
 		return nil, err
 	}
 	return &inf, nil
+}
+
+// HistoricalInferencesQuery selects one page of GetHistoricalInferences.
+// The zero value asks for the first page at the gateway's default page size.
+type HistoricalInferencesQuery struct {
+	// Limit is the page size, sent as the "limit" query param. Zero leaves it
+	// to the gateway default; the gateway also caps it at its maximum.
+	Limit int
+	// Cursor is the previous page's Pagination.NextCursor, sent as the
+	// "cursor" query param. Empty starts at the newest row the gateway serves.
+	Cursor string
+}
+
+// HistoricalInference is one row of network-inference history. CombinedValue
+// and NaiveValue line up by index with HistoricalInferencesMetadata.LabelNames.
+type HistoricalInference struct {
+	TimestampUTC  time.Time `json:"timestamp_utc"`
+	HeightTx      int64     `json:"height_tx"`
+	Nonce         int64     `json:"nonce"`
+	CombinedValue []string  `json:"combined_value"`
+	NaiveValue    []string  `json:"naive_value"`
+}
+
+// HistoricalInferencesMetadata describes the topic a history page belongs to.
+type HistoricalInferencesMetadata struct {
+	Network          string   `json:"network"`
+	TopicID          int64    `json:"topic_id"`
+	LabelNames       []string `json:"label_names"`
+	OutlierResistant bool     `json:"outlier_resistant"`
+}
+
+// HistoricalInferencesPagination is the cursor state of a history page.
+// NextCursor is nil on the last page.
+type HistoricalInferencesPagination struct {
+	Limit        int     `json:"limit"`
+	NextCursor   *string `json:"next_cursor"`
+	RowsReturned int     `json:"rows_returned"`
+}
+
+// HistoricalInferences is one page from GET /{network}/historical/inference/{topic_id}.
+// Rows are ordered newest first.
+type HistoricalInferences struct {
+	Metadata   HistoricalInferencesMetadata   `json:"metadata"`
+	Inferences []HistoricalInference          `json:"inferences"`
+	Pagination HistoricalInferencesPagination `json:"pagination"`
+}
+
+// GetHistoricalInferences returns one page of past network inferences for
+// topicID. To read further back, call it again with Cursor set to the
+// returned Pagination.NextCursor until that is nil.
+//
+// The gateway requires a minimum account balance for this route; below it the
+// error matches ErrInsufficientBalance.
+func (c *apiClient) GetHistoricalInferences(
+	ctx context.Context,
+	topicID uint64,
+	q HistoricalInferencesQuery,
+) (*HistoricalInferences, error) {
+	if q.Limit < 0 {
+		return nil, errors.Errorf("limit must not be negative (got %d)", q.Limit)
+	}
+	query := map[string]string{}
+	if q.Limit > 0 {
+		query["limit"] = strconv.Itoa(q.Limit)
+	}
+	if cursor := strings.TrimSpace(q.Cursor); cursor != "" {
+		query["cursor"] = cursor
+	}
+
+	path := fmt.Sprintf("%s/historical/inference/%d", c.network, topicID)
+	reqURL, err := c.gatewayURL(path, query)
+	if err != nil {
+		return nil, errors.WithMessage(err, "could not parse url")
+	}
+
+	var page HistoricalInferences
+	if err := c.doJSON(ctx, "GetHistoricalInferences", http.MethodGet, reqURL, &page); err != nil {
+		return nil, err
+	}
+	return &page, nil
 }

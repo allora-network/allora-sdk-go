@@ -10,7 +10,7 @@
 | Go file | Owns |
 |---------|------|
 | `client.api.go` | Defaults, auth, HTTP engine, sentinels |
-| `client.api_gateway.go` | Topics + `NetworkInference` |
+| `client.api_gateway.go` | Topics, `NetworkInference`, `HistoricalInferences` |
 | `client.api_data.go` | Datasets + candles |
 | `http_backoff.go` | Optional retries |
 
@@ -28,7 +28,8 @@
    {DefaultAPIBaseURL}              {DefaultDataAPIBaseURL}
    /{network}/topics                /datasets/
    /{network}/inference/{id}        /datasets/search/?ticker=
-                                    /rows/?…
+   /{network}/historical/           /rows/?…
+     inference/{id}
 ```
 
 | Constant | Default |
@@ -92,7 +93,7 @@ There is **no** single-topic gateway route yet: `GetTopic(id)` scans the catalog
 
 ## 2. Network inference — `GET /{network}/inference/{topic_id}`
 
-Optional query: `evm_chain_id=<uint|slug>` (consumer signatures).
+No query params. SDKs request unsigned inferences only; they do not expose the gateway's `evm_chain_id` signing option.
 
 ### `NetworkInference` (public SDK type = flat gateway JSON)
 
@@ -119,16 +120,10 @@ Optional query: `evm_chain_id=<uint|slug>` (consumer signatures).
   "network_inference_normalized": "0.00006678",
   "token_decimals": 18,
   "timestamp": 1784025644,
-  "signature": "0x…",
   "confidence_interval_percentiles": ["…"],
   "confidence_interval_percentiles_normalized": ["…"],
   "confidence_interval_values": ["…"],
-  "confidence_interval_values_normalized": ["…"],
-  "evm_chain_id": 8453,
-  "consumer_address": "0x…",
-  "vector_signature": "0x…",
-  "vector_signature_public": "0x…",
-  "signature_extra_data": ""
+  "confidence_interval_values_normalized": ["…"]
 }
 ```
 
@@ -144,6 +139,55 @@ Optional query: `evm_chain_id=<uint|slug>` (consumer signatures).
 |-------------------|------------------|
 | `network_inference_normalized` | `network_inference` (base units) |
 | `confidence_interval_values_normalized` | raw CI values when decimals matter |
+
+The gateway also sends `"signature": ""` on unsigned responses. SDKs ignore it.
+
+---
+
+## 2b. Inference history — `GET /{network}/historical/inference/{topic_id}`
+
+Query params (both optional):
+
+| Param | Type | Notes |
+|-------|------|-------|
+| `limit` | positive int | Page size. Gateway default 100, capped at its max (5000). Omit to use the default. |
+| `cursor` | int (as string) | The previous page's `pagination.next_cursor`. Omit for the first page. |
+
+Requires a minimum account balance: below it the gateway returns 402
+`{"error":"insufficient balance for historical access"}`. Rows are newest
+first; the gateway leaves out the most recent few inferences and limits how far
+back it reads. `offchain` is not served.
+
+### `HistoricalInferences` (public SDK type = gateway wire)
+
+```json
+{
+  "metadata": {
+    "network": "mainnet",
+    "topic_id": 72,
+    "label_names": ["y"],
+    "outlier_resistant": true
+  },
+  "inferences": [
+    {
+      "timestamp_utc": "2026-11-30T12:00:00.123456Z",
+      "height_tx": 5123,
+      "nonce": 4410,
+      "combined_value": ["97123.45"],
+      "naive_value": ["97000.01"]
+    }
+  ],
+  "pagination": {
+    "limit": 100,
+    "next_cursor": "4410",
+    "rows_returned": 1
+  }
+}
+```
+
+- `combined_value[i]` / `naive_value[i]` belong to `metadata.label_names[i]`.
+- `next_cursor` is `null` on the last page.
+- Pagination stays simple: one method call returns one page. Callers loop on `next_cursor`.
 
 ---
 
@@ -243,7 +287,8 @@ Either aggregate top-level OHLC **or** nested `values`:
 |------------|-----|----------------------|
 | List topics | `GetTopics()` → stream of `Topic` | `get_topics` / `getAllTopics` → `Topic[]` |
 | One topic + best-effort inference | `GetTopic(id)` → `Topic` | `get_topic` |
-| Full inference | `GetNetworkInference(id, …)` → `NetworkInference` | `get_network_inference` |
+| Latest inference (unsigned) | `GetNetworkInference(ctx, id)` → `NetworkInference` | `get_network_inference` |
+| Inference history page | `GetHistoricalInferences(ctx, id, HistoricalInferencesQuery{Limit, Cursor})` → `HistoricalInferences` | `get_historical_inferences(topic_id, limit=, cursor=)` / `getHistoricalInferences(topicId, {limit, cursor})` |
 | One candle page | `GetCandles(query)` → `CandlePage` | `get_candles` |
 | All candle pages | `IterCandles(query)` | async iterator / generator |
 | Datasets | `ListDatasets`, `FindDatasetsByTicker` | same |
@@ -254,12 +299,30 @@ Constructor: require API key; dual base URLs; default network `mainnet`; optiona
 
 ## 6. Errors (semantic)
 
+Gateway HTTP errors map the same way in every SDK. The base error always
+carries status, message (`error` field of the body) and raw body.
+
+| Gateway status | Go | Meaning |
+|----------------|----|---------|
+| 401 | `ErrUnauthorized` | missing, invalid or revoked API key |
+| 402 | `ErrInsufficientBalance` | balance too low (history minimum, per-call price, spend limit) |
+| 404 | `ErrTopicNotFound` | unknown topic. The gateway returns 503 for unknown topics today and is moving to 404; SDKs map 404 regardless. |
+| 429 | `ErrRateLimited` + `*RateLimitError{RetryAfter}` | rate limited; `Retry-After` header in seconds |
+| anything else | `*APIError` | |
+
+Go: every gateway error matches `errors.As(err, &*APIError)`; the sentinels
+match with `errors.Is`. Atlas errors are plain `*APIError` with no sentinel.
+
+Retries (optional backoff transport): only 408, 429 and 5xx, only for
+idempotent methods. Never 401, 402 or 404.
+
+Other sentinels:
+
 | Sentinel / kind | When |
 |-----------------|------|
-| Topic not found | id missing from catalog |
+| Topic not found | id missing from catalog (`GetTopic`), or gateway 404 |
 | Dataset not found | ticker search empty |
 | Ambiguous ticker | multiple datasets, no unique 1m pick |
-| HTTP non-2xx | wrap status + body; 4xx = caller fault, 5xx/429/408 retryable when transport retries |
 
 ---
 
@@ -272,6 +335,9 @@ Constructor: require API key; dual base URLs; default network `mainnet`; optiona
 - [ ] Dual auth headers correct
 - [ ] `next` URL host check + pagination cycle/cap
 - [ ] Prefer `network_inference_normalized` for human prices
+- [ ] No signed-inference option and no signature fields on `NetworkInference`
+- [ ] History method sends exactly `limit` and `cursor`; returns the §2b shape
+- [ ] Gateway status → error mapping per §6
 - [ ] Unit tests with mocked gateway/Atlas JSON from this doc
 
 When unsure: **match Go’s exported structs and JSON tags** in `client.api_gateway.go` / `client.api_data.go`.

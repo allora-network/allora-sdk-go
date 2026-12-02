@@ -52,17 +52,83 @@ func (_m *MockAPIClient) EXPECT() *MockAPIClient_Expecter {
 	return &MockAPIClient_Expecter{mock: &_m.Mock}
 }
 
-// GetNetworkInference provides a mock function for the type MockAPIClient
-func (_mock *MockAPIClient) GetNetworkInference(ctx context.Context, topicID uint64, opts ...allora.InferenceOption) (*allora.NetworkInference, error) {
-	// allora.InferenceOption
-	_va := make([]any, len(opts))
-	for _i := range opts {
-		_va[_i] = opts[_i]
+// GetHistoricalInferences provides a mock function for the type MockAPIClient
+func (_mock *MockAPIClient) GetHistoricalInferences(ctx context.Context, topicID uint64, q allora.HistoricalInferencesQuery) (*allora.HistoricalInferences, error) {
+	ret := _mock.Called(ctx, topicID, q)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetHistoricalInferences")
 	}
-	var _ca []any
-	_ca = append(_ca, ctx, topicID)
-	_ca = append(_ca, _va...)
-	ret := _mock.Called(_ca...)
+
+	var r0 *allora.HistoricalInferences
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint64, allora.HistoricalInferencesQuery) (*allora.HistoricalInferences, error)); ok {
+		return returnFunc(ctx, topicID, q)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint64, allora.HistoricalInferencesQuery) *allora.HistoricalInferences); ok {
+		r0 = returnFunc(ctx, topicID, q)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*allora.HistoricalInferences)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, uint64, allora.HistoricalInferencesQuery) error); ok {
+		r1 = returnFunc(ctx, topicID, q)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockAPIClient_GetHistoricalInferences_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetHistoricalInferences'
+type MockAPIClient_GetHistoricalInferences_Call struct {
+	*mock.Call
+}
+
+// GetHistoricalInferences is a helper method to define mock.On call
+//   - ctx context.Context
+//   - topicID uint64
+//   - q allora.HistoricalInferencesQuery
+func (_e *MockAPIClient_Expecter) GetHistoricalInferences(ctx any, topicID any, q any) *MockAPIClient_GetHistoricalInferences_Call {
+	return &MockAPIClient_GetHistoricalInferences_Call{Call: _e.mock.On("GetHistoricalInferences", ctx, topicID, q)}
+}
+
+func (_c *MockAPIClient_GetHistoricalInferences_Call) Run(run func(ctx context.Context, topicID uint64, q allora.HistoricalInferencesQuery)) *MockAPIClient_GetHistoricalInferences_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 uint64
+		if args[1] != nil {
+			arg1 = args[1].(uint64)
+		}
+		var arg2 allora.HistoricalInferencesQuery
+		if args[2] != nil {
+			arg2 = args[2].(allora.HistoricalInferencesQuery)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *MockAPIClient_GetHistoricalInferences_Call) Return(historicalInferences *allora.HistoricalInferences, err error) *MockAPIClient_GetHistoricalInferences_Call {
+	_c.Call.Return(historicalInferences, err)
+	return _c
+}
+
+func (_c *MockAPIClient_GetHistoricalInferences_Call) RunAndReturn(run func(ctx context.Context, topicID uint64, q allora.HistoricalInferencesQuery) (*allora.HistoricalInferences, error)) *MockAPIClient_GetHistoricalInferences_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetNetworkInference provides a mock function for the type MockAPIClient
+func (_mock *MockAPIClient) GetNetworkInference(ctx context.Context, topicID uint64) (*allora.NetworkInference, error) {
+	ret := _mock.Called(ctx, topicID)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetNetworkInference")
@@ -70,18 +136,18 @@ func (_mock *MockAPIClient) GetNetworkInference(ctx context.Context, topicID uin
 
 	var r0 *allora.NetworkInference
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, uint64, ...allora.InferenceOption) (*allora.NetworkInference, error)); ok {
-		return returnFunc(ctx, topicID, opts...)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint64) (*allora.NetworkInference, error)); ok {
+		return returnFunc(ctx, topicID)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, uint64, ...allora.InferenceOption) *allora.NetworkInference); ok {
-		r0 = returnFunc(ctx, topicID, opts...)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint64) *allora.NetworkInference); ok {
+		r0 = returnFunc(ctx, topicID)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*allora.NetworkInference)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, uint64, ...allora.InferenceOption) error); ok {
-		r1 = returnFunc(ctx, topicID, opts...)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, uint64) error); ok {
+		r1 = returnFunc(ctx, topicID)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -96,13 +162,11 @@ type MockAPIClient_GetNetworkInference_Call struct {
 // GetNetworkInference is a helper method to define mock.On call
 //   - ctx context.Context
 //   - topicID uint64
-//   - opts ...allora.InferenceOption
-func (_e *MockAPIClient_Expecter) GetNetworkInference(ctx any, topicID any, opts ...any) *MockAPIClient_GetNetworkInference_Call {
-	return &MockAPIClient_GetNetworkInference_Call{Call: _e.mock.On("GetNetworkInference",
-		append([]any{ctx, topicID}, opts...)...)}
+func (_e *MockAPIClient_Expecter) GetNetworkInference(ctx any, topicID any) *MockAPIClient_GetNetworkInference_Call {
+	return &MockAPIClient_GetNetworkInference_Call{Call: _e.mock.On("GetNetworkInference", ctx, topicID)}
 }
 
-func (_c *MockAPIClient_GetNetworkInference_Call) Run(run func(ctx context.Context, topicID uint64, opts ...allora.InferenceOption)) *MockAPIClient_GetNetworkInference_Call {
+func (_c *MockAPIClient_GetNetworkInference_Call) Run(run func(ctx context.Context, topicID uint64)) *MockAPIClient_GetNetworkInference_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -112,18 +176,9 @@ func (_c *MockAPIClient_GetNetworkInference_Call) Run(run func(ctx context.Conte
 		if args[1] != nil {
 			arg1 = args[1].(uint64)
 		}
-		var arg2 []allora.InferenceOption
-		variadicArgs := make([]allora.InferenceOption, len(args)-2)
-		for i, a := range args[2:] {
-			if a != nil {
-				variadicArgs[i] = a.(allora.InferenceOption)
-			}
-		}
-		arg2 = variadicArgs
 		run(
 			arg0,
 			arg1,
-			arg2...,
 		)
 	})
 	return _c
@@ -134,7 +189,7 @@ func (_c *MockAPIClient_GetNetworkInference_Call) Return(networkInference *allor
 	return _c
 }
 
-func (_c *MockAPIClient_GetNetworkInference_Call) RunAndReturn(run func(ctx context.Context, topicID uint64, opts ...allora.InferenceOption) (*allora.NetworkInference, error)) *MockAPIClient_GetNetworkInference_Call {
+func (_c *MockAPIClient_GetNetworkInference_Call) RunAndReturn(run func(ctx context.Context, topicID uint64) (*allora.NetworkInference, error)) *MockAPIClient_GetNetworkInference_Call {
 	_c.Call.Return(run)
 	return _c
 }
