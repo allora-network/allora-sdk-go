@@ -227,6 +227,10 @@ func ParseRetryAfter(v string) time.Duration {
 // IsTransient reports whether a transport error is likely to clear on its
 // own: a refused or reset connection, an unexpected EOF, a closed connection,
 // or a network timeout.
+//
+// Because context.DeadlineExceeded implements net.Error with Timeout() == true,
+// IsTransient returns true for it; callers must check ctx.Err() != nil first so
+// caller-side request deadlines are not classified as transient upstream errors.
 func IsTransient(err error) bool {
 	for _, target := range []error{
 		syscall.ECONNREFUSED, syscall.ECONNRESET,
