@@ -219,8 +219,9 @@ func WithLogger(logger zerolog.Logger) APIClientOption {
 // For gateway responses, an APIError also matches a status sentinel under
 // errors.Is: 402 ErrInsufficientBalance, 429 ErrRateLimited, and 404
 // ErrTopicNotFound on topic routes (GetNetworkInference,
-// GetHistoricalInferences). A 429 is returned as a *RateLimitError, which
-// wraps the *APIError. Other statuses, 401 included, are a plain *APIError.
+// GetHistoricalInferences) when Code is "topic_not_found". A 429 is returned
+// as a *RateLimitError, which wraps the *APIError. Other statuses, 401 and
+// code-less 404s included, are a plain *APIError.
 type APIError struct {
 	StatusCode int
 	// Message is the "error" field of the response body, if any.
@@ -269,8 +270,8 @@ var (
 	// ErrTopicNotFound is returned by GetTopic when the id is absent from the
 	// catalog, and matches gateway 404 responses from topic routes
 	// (GetNetworkInference, GetHistoricalInferences) whose body code is
-	// "topic_not_found" or absent. Any other 404 code, and a 404 from
-	// GetTopics, is a plain *APIError.
+	// "topic_not_found". Code-less 404s, any other 404 code, and a 404 from
+	// GetTopics stay a plain *APIError.
 	ErrTopicNotFound = errors.Sentinel("topic not found", errors.ErrNotFound)
 
 	// ErrRateLimited matches gateway 429 responses. Use errors.As with a
@@ -279,8 +280,9 @@ var (
 )
 
 // gatewayCodeTopicNotFound is the gateway error body code for an unknown
-// topic. Other 404 codes (network_not_enabled, invalid_network,
-// network_not_supported, invalid_topic_id) stay a plain *APIError.
+// topic. Code-less 404s (e.g. invalid network or invalid topic_id) and other
+// 404 codes (network_not_enabled, invalid_network, network_not_supported,
+// invalid_topic_id) stay a plain *APIError.
 const gatewayCodeTopicNotFound = "topic_not_found"
 
 // errorScope says which status sentinels a route's errors may carry.
@@ -306,7 +308,7 @@ func gatewayStatusSentinel(scope errorScope, status int, code string) error {
 		return ErrRateLimited
 	case status == http.StatusNotFound &&
 		scope == errorScopeGatewayTopic &&
-		(code == "" || code == gatewayCodeTopicNotFound):
+		code == gatewayCodeTopicNotFound:
 		return ErrTopicNotFound
 	default:
 		return nil

@@ -232,9 +232,9 @@ Gateway methods return errors you can test with `errors.Is` / `errors.As`.
 | Status | Match with |
 |--------|------------|
 | 402 | `allora.ErrInsufficientBalance` |
-| 404 from `GetNetworkInference` / `GetHistoricalInferences` with body `code` `topic_not_found` or no code | `allora.ErrTopicNotFound` |
+| 404 from `GetNetworkInference` / `GetHistoricalInferences` with body `code` `topic_not_found` | `allora.ErrTopicNotFound` |
 | 429 | `allora.ErrRateLimited`; `*allora.RateLimitError` has `RetryAfter` (from the `Retry-After` header, else the body's `retry_after`) |
-| 401, 404 from `GetTopics`, 404 with any other `code`, others | `*allora.APIError` only (check `StatusCode` and `Code`) |
+| 401, 404 from `GetTopics`, 404 without `code` or with any other `code`, others | `*allora.APIError` only (check `StatusCode` and `Code`) |
 | other | `*allora.APIError` only |
 
 ```go

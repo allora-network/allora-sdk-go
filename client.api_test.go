@@ -116,6 +116,7 @@ func TestHTTP404MatchesErrNotFoundKind(t *testing.T) {
 	_, err := client.GetNetworkInference(context.Background(), 1)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errors.ErrNotFound)
+	require.NotErrorIs(t, err, ErrTopicNotFound)
 	require.Equal(t, http.StatusNotFound, errors.GetStatusCode(err))
 	require.Equal(t, errors.FaultCaller, errors.GetFault(err))
 }
@@ -360,7 +361,8 @@ func TestGetNetworkInferenceMapsHTTPErrors(t *testing.T) {
 	require.False(t, errors.IsRetryable(err))
 }
 
-func TestGatewayStatusErrorMapping(t *testing.T) {
+func runGatewayStatusErrorMappingCases(t *testing.T, makeClient func(t *testing.T, h http.HandlerFunc) *apiClient) {
+	t.Helper()
 	sentinels := []error{ErrInsufficientBalance, ErrTopicNotFound, ErrRateLimited}
 	cases := []struct {
 		name      string
@@ -372,7 +374,9 @@ func TestGatewayStatusErrorMapping(t *testing.T) {
 	}{
 		{"401 plain", http.StatusUnauthorized, `{"error":"missing or invalid api key"}`, nil, "", false},
 		{"402", http.StatusPaymentRequired, `{"error":"insufficient balance for historical access"}`, ErrInsufficientBalance, "", false},
-		{"404 no code", http.StatusNotFound, `{"error":"topic not found"}`, ErrTopicNotFound, "", false},
+		{"404 no code", http.StatusNotFound, `{"error":"topic not found"}`, nil, "", false},
+		{"404 no code invalid network", http.StatusNotFound, `{"error":"invalid network \"offchain\""}`, nil, "", false},
+		{"404 no code invalid topic_id", http.StatusNotFound, `{"error":"invalid topic_id"}`, nil, "", false},
 		{"404 topic_not_found", http.StatusNotFound, `{"error":"topic not found","code":"topic_not_found"}`, ErrTopicNotFound, "topic_not_found", false},
 		{"404 network_not_enabled", http.StatusNotFound, `{"error":"network not enabled","code":"network_not_enabled"}`, nil, "network_not_enabled", false},
 		{"404 invalid_network", http.StatusNotFound, `{"error":"invalid network","code":"invalid_network"}`, nil, "invalid_network", false},
@@ -385,16 +389,13 @@ func TestGatewayStatusErrorMapping(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			client := makeClient(t, func(w http.ResponseWriter, r *http.Request) {
 				if tc.status == http.StatusTooManyRequests {
 					w.Header().Set("Retry-After", "7")
 				}
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
-			}))
-			defer srv.Close()
-
-			client := testClient(t, srv.URL, "http://data.example/api")
+			})
 			calls := map[string]func() error{
 				"GetHistoricalInferences": func() error {
 					_, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{})
@@ -414,6 +415,9 @@ func TestGatewayStatusErrorMapping(t *testing.T) {
 				require.Equal(t, tc.status, apiErr.StatusCode, name)
 				require.Equal(t, tc.code, apiErr.Code, name)
 				require.Equal(t, tc.retryable, errors.IsRetryable(err), name)
+				if tc.status == http.StatusNotFound {
+					require.ErrorIs(t, err, errors.ErrNotFound, name)
+				}
 				for _, s := range sentinels {
 					require.Equal(t, s == tc.want, errors.Is(err, s), "%s: errors.Is(err, %v)", name, s)
 				}
@@ -428,6 +432,20 @@ func TestGatewayStatusErrorMapping(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGatewayStatusErrorMapping(t *testing.T) {
+	runGatewayStatusErrorMappingCases(t, func(t *testing.T, h http.HandlerFunc) *apiClient {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		return testClient(t, srv.URL, "http://data.example/api")
+	})
+}
+
+func TestGatewayStatusErrorMappingComposition(t *testing.T) {
+	runGatewayStatusErrorMappingCases(t, func(t *testing.T, h http.HandlerFunc) *apiClient {
+		return testClientWithHandler(t, h)
+	})
 }
 
 func TestRateLimitRetryAfterFallsBackToBody(t *testing.T) {

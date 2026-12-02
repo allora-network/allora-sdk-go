@@ -304,13 +304,14 @@ the body, empty when absent) and raw body.
 | Gateway status | Go | Meaning |
 |----------------|----|---------|
 | 402 | `ErrInsufficientBalance` | balance too low (history minimum, per-call price, spend limit) |
-| 404 on a topic route, `code` is `topic_not_found` or absent | `ErrTopicNotFound` | unknown topic. Topic routes: latest inference, history. The gateway returns 503 for unknown topics today and is moving to 404; SDKs map 404 regardless. |
+| 404 on a topic route with `code == "topic_not_found"` | `ErrTopicNotFound` | unknown topic. Topic routes: latest inference, history. The gateway returns 503 for unknown topics today and is moving to 404 with `code: "topic_not_found"`; SDKs map only 404s whose body `code` is `"topic_not_found"` (code-less 404s stay a plain `*APIError`). |
 | 429 | `ErrRateLimited` + `*RateLimitError{RetryAfter}` | rate limited. `RetryAfter` is the `Retry-After` header (seconds), else the body's `retry_after` (seconds), else zero. |
-| 401, 404 from `/topics`, 404 with any other `code`, anything else | `*APIError` | 401: missing, invalid or revoked key. 404 on `/topics`: disabled or invalid network. |
+| 401, 404 from `/topics`, 404 without `code` or with any other `code`, anything else | `*APIError` | 401: missing, invalid or revoked key. 404 on `/topics` or code-less 404s on topic routes: disabled/invalid network or invalid `topic_id`. |
 
 Error bodies are `{"error": "...", "code": "..."}`, plus `retry_after`
-(seconds) on 429. SDKs expose `code` and tolerate its absence. 404 codes that
-stay a plain `APIError` even on topic routes: `network_not_enabled`,
+(seconds) on 429. SDKs expose `code` and tolerate its absence. 404 responses
+that stay a plain `APIError` even on topic routes: code-less 404s (e.g.
+`invalid network`, `invalid topic_id`) and codes such as `network_not_enabled`,
 `invalid_network`, `network_not_supported`, `invalid_topic_id`.
 
 `X-RateLimit-Limit` is the rate-limit bucket capacity (currently 60), not a
@@ -326,7 +327,7 @@ Other sentinels:
 
 | Sentinel / kind | When |
 |-----------------|------|
-| Topic not found | id missing from catalog (`GetTopic`), or gateway 404 on a topic route |
+| Topic not found | id missing from catalog (`GetTopic`), or gateway 404 with `code == "topic_not_found"` on a topic route |
 | Dataset not found | ticker search empty |
 | Ambiguous ticker | multiple datasets, no unique 1m pick |
 
