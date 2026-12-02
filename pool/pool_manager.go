@@ -418,9 +418,10 @@ func (cpm *ClientPoolManager[T]) computeAndSetBackoff(clientURL string, base tim
 		fails = bs.failures // keep exponential counter
 	}
 
-	// base doubles per consecutive failure (at most 2^30), limited to the
-	// policy's Max, then gets jitter. backoff.Policy saturates at Max instead
-	// of overflowing.
+	// Callers pass base = ExpDelay(attempt) (~100ms * 2^attempt), and
+	// penalty.Delay scales it by 2^min(fails, 30) (~100ms * 2^(attempt+fails)),
+	// capped at cpm.failover.Max (30s) before jitter. backoff.Policy saturates
+	// at Max instead of overflowing.
 	penalty := backoff.Policy{Base: base, Max: cpm.failover.Max, JitterFrac: cpm.failover.JitterFrac}
 	delay := penalty.Delay(min(fails, 30))
 
