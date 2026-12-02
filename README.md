@@ -249,8 +249,10 @@ case errors.As(err, &rl):
 }
 ```
 
-`WithDefaultBackoff` / `WithBackoff` retry only 408, 429 and 5xx responses on
-GET requests. 401, 402 and 404 are never retried.
+`WithDefaultBackoff` / `WithBackoff` retry 408, 429 and 5xx responses, as well
+as retryable transport errors (such as timeouts and connection resets), on
+idempotent requests (`GET`, `HEAD`, `OPTIONS`, `TRACE`). 401, 402 and 404 are
+never retried.
 
 ## API Reference
 
