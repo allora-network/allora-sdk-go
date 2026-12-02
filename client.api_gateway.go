@@ -142,7 +142,9 @@ type HistoricalInferencesQuery struct {
 	// error. The gateway caps it at its maximum.
 	Limit int
 	// Cursor is the previous page's Pagination.NextCursor, sent as the
-	// "cursor" query param. Empty starts at the newest row the gateway serves.
+	// "cursor" query param. Empty starts at the newest row the gateway serves;
+	// a non-empty whitespace-only cursor is an error, and non-empty cursors
+	// are forwarded unchanged.
 	Cursor string
 }
 
@@ -198,8 +200,11 @@ func (c *apiClient) GetHistoricalInferences(
 	if q.Limit > 0 {
 		query["limit"] = strconv.Itoa(q.Limit)
 	}
-	if cursor := strings.TrimSpace(q.Cursor); cursor != "" {
-		query["cursor"] = cursor
+	if q.Cursor != "" {
+		if strings.TrimSpace(q.Cursor) == "" {
+			return nil, errors.New("cursor must not be blank")
+		}
+		query["cursor"] = q.Cursor
 	}
 
 	path := fmt.Sprintf("%s/historical/inference/%d", c.network, topicID)

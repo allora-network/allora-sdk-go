@@ -652,6 +652,31 @@ func TestGetHistoricalInferences(t *testing.T) {
 	_, err = client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{Limit: -1})
 	require.Error(t, err)
 	require.Len(t, sawQueries, 3, "a negative limit is rejected before any request")
+
+	_, err = client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{Cursor: "   "})
+	require.Error(t, err)
+	require.Len(t, sawQueries, 3, "a whitespace-only cursor is rejected before any request")
+}
+
+func TestGetHistoricalInferencesCursorComposition(t *testing.T) {
+	var sawQueries []string
+	client := testClientWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		sawQueries = append(sawQueries, r.URL.RawQuery)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"metadata":   map[string]any{"network": "testnet", "topic_id": 42},
+			"inferences": []any{},
+			"pagination": map[string]any{"limit": 100, "next_cursor": nil, "rows_returned": 0},
+		})
+	})
+
+	_, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{Cursor: "   "})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cursor")
+	require.Empty(t, sawQueries, "whitespace-only cursor must fail before making an HTTP request")
+
+	_, err = client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{Cursor: " 4410 "})
+	require.NoError(t, err)
+	require.Equal(t, []string{"cursor=+4410+"}, sawQueries, "non-empty cursor must be forwarded unchanged without trimming")
 }
 
 func TestIterCandlesNativeShape(t *testing.T) {
