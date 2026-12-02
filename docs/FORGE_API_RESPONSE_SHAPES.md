@@ -305,11 +305,11 @@ the body, empty when absent) and raw body.
 |----------------|----|---------|
 | 402 | `ErrInsufficientBalance` | balance too low (history minimum, per-call price, spend limit) |
 | 404 on a topic route with `code == "topic_not_found"` | `ErrTopicNotFound` | unknown topic. Topic routes: latest inference, history. The gateway returns 503 for unknown topics today and is moving to 404 with `code: "topic_not_found"`; SDKs map only 404s whose body `code` is `"topic_not_found"` (code-less 404s stay a plain `*APIError`). |
-| 429 | `ErrRateLimited` + `*RateLimitError{RetryAfter}` | rate limited. `RetryAfter` is the `Retry-After` header (seconds), else the body's `retry_after` (seconds), else zero. |
+| 429 | `ErrRateLimited` + `*RateLimitError{RetryAfter}` | rate limited. `RetryAfter` uses a valid `Retry-After` header (non-negative integer seconds or RFC HTTP-date, including literal `0` and past dates), else the body's finite non-negative numeric `retry_after` (seconds), else zero. |
 | 401, 404 from `/topics`, 404 without `code` or with any other `code`, anything else | `*APIError` | 401: missing, invalid or revoked key. 404 on `/topics` or code-less 404s on topic routes: disabled/invalid network or invalid `topic_id`. |
 
 Error bodies are `{"error": "...", "code": "..."}`, plus `retry_after`
-(seconds) on 429. SDKs expose `code` and tolerate its absence. 404 responses
+(numeric seconds) on 429. SDKs expose `code` and tolerate its absence. 404 responses
 that stay a plain `APIError` even on topic routes: code-less 404s (e.g.
 `invalid network`, `invalid topic_id`) and codes such as `network_not_enabled`,
 `invalid_network`, `network_not_supported`, `invalid_topic_id`.
