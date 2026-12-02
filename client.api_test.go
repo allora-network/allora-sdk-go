@@ -548,27 +548,48 @@ func TestRateLimitDebugLogIncludesRetryAfter(t *testing.T) {
 	require.Contains(t, buf.String(), "retry_after=5s")
 }
 
-func TestTopicsRoute404IsPlainAPIError(t *testing.T) {
+func assertTopicsRoute404IsPlainAPIError(t *testing.T, makeClient func(t *testing.T, h http.HandlerFunc) *apiClient) {
+	t.Helper()
 	// A disabled or invalid network shows up as a 404 on /topics; that is not
 	// a missing topic.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var hits int
+	client := makeClient(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"error":"network not enabled"}`))
-	}))
-	defer srv.Close()
+	})
 
-	client := testClient(t, srv.URL, "http://data.example/api")
+	iterations := 0
 	for _, err := range client.GetTopics() {
+		iterations++
 		require.Error(t, err)
 		var apiErr *APIError
 		require.ErrorAs(t, err, &apiErr)
 		require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
 		require.NotErrorIs(t, err, ErrTopicNotFound)
+		require.ErrorIs(t, err, errors.ErrNotFound)
 	}
+	require.Equal(t, 1, iterations, "GetTopics must yield the fetch error rather than returning empty")
 
 	_, err := client.GetTopic(42)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrTopicNotFound)
+	require.ErrorIs(t, err, errors.ErrNotFound)
+	require.Equal(t, 2, hits)
+}
+
+func TestTopicsRoute404IsPlainAPIError(t *testing.T) {
+	assertTopicsRoute404IsPlainAPIError(t, func(t *testing.T, h http.HandlerFunc) *apiClient {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		return testClient(t, srv.URL, "http://data.example/api")
+	})
+}
+
+func TestTopicsRoute404IsPlainAPIErrorComposition(t *testing.T) {
+	assertTopicsRoute404IsPlainAPIError(t, func(t *testing.T, h http.HandlerFunc) *apiClient {
+		return testClientWithHandler(t, h)
+	})
 }
 
 func TestDataAPIErrorsCarryNoGatewaySentinels(t *testing.T) {
