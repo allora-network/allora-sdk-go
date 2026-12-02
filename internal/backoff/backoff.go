@@ -44,11 +44,52 @@ var (
 	HTTPRetryPolicy = Policy{Base: 1 * time.Second, Max: 30 * time.Second, JitterFrac: 0.1}
 )
 
+// maxDurationFloat is 2^63, the smallest float64 that overflows int64 /
+// time.Duration. Note that float64(math.MaxInt64) itself rounds up to 2^63.
+const maxDurationFloat = float64(1 << 63)
+
+func durationFromFloat(scaled float64) time.Duration {
+	if math.IsNaN(scaled) {
+		return 0
+	}
+	if scaled >= maxDurationFloat {
+		return time.Duration(math.MaxInt64)
+	}
+	if scaled <= float64(math.MinInt64) {
+		return time.Duration(math.MinInt64)
+	}
+	return time.Duration(scaled)
+}
+
 // Exp returns the nominal delay after n failures: Base * 2^n, limited to Max,
 // without jitter. It saturates at Max instead of overflowing. A negative n
 // divides Base by 2^-n.
 func (p Policy) Exp(n int) time.Duration {
-	return time.Duration(p.expFloat(n))
+	if n < 0 {
+		d := float64(p.Base) * math.Pow(2, float64(n))
+		if d > float64(p.Max) {
+			return p.Max
+		}
+		return durationFromFloat(d)
+	}
+	return p.expInt(n)
+}
+
+func (p Policy) expInt(n int) time.Duration {
+	if p.Base <= 0 {
+		// A non-positive base never grows towards Max. Keep the plain product
+		// the pool always computed for it, with n limited to 30 as it was.
+		return min(p.Base*time.Duration(1<<min(n, 30)), p.Max)
+	}
+	d := p.Base
+	for i := 0; i < n && d <= p.Max; i++ {
+		if d > p.Max/2 {
+			d = p.Max
+			break
+		}
+		d *= 2
+	}
+	return min(d, p.Max)
 }
 
 // expFloat is Exp as a float64, so a negative n keeps its fraction until
@@ -61,20 +102,7 @@ func (p Policy) expFloat(n int) float64 {
 		}
 		return d
 	}
-	if p.Base <= 0 {
-		// A non-positive base never grows towards Max. Keep the plain product
-		// the pool always computed for it, with n limited to 30 as it was.
-		return float64(min(p.Base*time.Duration(1<<min(n, 30)), p.Max))
-	}
-	d := p.Base
-	for i := 0; i < n && d <= p.Max; i++ {
-		if d > p.Max/2 {
-			d = p.Max
-			break
-		}
-		d *= 2
-	}
-	return float64(min(d, p.Max))
+	return float64(p.expInt(n))
 }
 
 // Delay returns Exp(n) with jitter. The jitter is applied after the Max
@@ -116,7 +144,7 @@ func (p Policy) cappedDelay(n int, r float64) time.Duration {
 func (p Policy) jitter(d, r float64) time.Duration {
 	frac := max(p.JitterFrac, 0)
 	factor := math.Max(0, 1+(r*2-1)*frac)
-	return time.Duration(d * factor)
+	return durationFromFloat(d * factor)
 }
 
 // RetryableStatus reports whether an HTTP status is worth retrying on the

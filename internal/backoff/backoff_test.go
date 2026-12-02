@@ -292,3 +292,35 @@ func TestIsTransientTable(t *testing.T) {
 		require.Equal(t, tc.want, IsTransient(tc.err), "err=%v", tc.err)
 	}
 }
+
+func TestExpAndJitterSaturateNearMaxDuration(t *testing.T) {
+	pMax := Policy{Base: 100 * time.Millisecond, Max: time.Duration(math.MaxInt64)}
+	require.Equal(t, time.Duration(math.MaxInt64), pMax.Exp(100))
+	require.Equal(t, time.Duration(math.MaxInt64), Policy{Base: time.Duration(math.MaxInt64), Max: time.Duration(math.MaxInt64)}.Exp(0))
+
+	pNearMax := Policy{Base: 100 * time.Millisecond, Max: time.Duration(math.MaxInt64 - 1)}
+	require.Equal(t, time.Duration(math.MaxInt64-1), pNearMax.Exp(100))
+
+	pJitter := Policy{Base: time.Duration(math.MaxInt64), Max: time.Duration(math.MaxInt64), JitterFrac: 0.5}
+	for _, r := range []float64{0, 0.25, 0.5, 0.75, math.Nextafter(1, 0)} {
+		for _, d := range []time.Duration{time.Duration(math.MaxInt64), time.Duration(math.MaxInt64 - 1)} {
+			got := pJitter.jitter(float64(d), r)
+			require.GreaterOrEqual(t, got, time.Duration(math.MaxInt64/2), "d=%d r=%v", d, r)
+		}
+		require.GreaterOrEqual(t, pJitter.delay(100, r), time.Duration(math.MaxInt64/2), "delay r=%v", r)
+		require.GreaterOrEqual(t, pJitter.cappedDelay(100, r), time.Duration(math.MaxInt64/2), "cappedDelay r=%v", r)
+	}
+	require.Equal(t, time.Duration(math.MaxInt64), pJitter.jitter(float64(math.MaxInt64), 0.5))
+	require.Equal(t, time.Duration(math.MaxInt64), pJitter.jitter(float64(math.MaxInt64), 0.99))
+	require.Equal(t, time.Duration(math.MaxInt64), Policy{JitterFrac: 0}.jitter(float64(math.MaxInt64-1), 0.5))
+
+	for i := 0; i < 100; i++ {
+		require.GreaterOrEqual(t, pJitter.Jitter(time.Duration(math.MaxInt64)), time.Duration(math.MaxInt64/2))
+		require.GreaterOrEqual(t, pJitter.Jitter(time.Duration(math.MaxInt64-1)), time.Duration(math.MaxInt64/2))
+		require.GreaterOrEqual(t, pJitter.Delay(100), time.Duration(math.MaxInt64/2))
+		require.GreaterOrEqual(t, pJitter.CappedDelay(100), time.Duration(math.MaxInt64/2))
+	}
+
+	require.Equal(t, time.Duration(0), pJitter.jitter(math.NaN(), 0.5))
+	require.Equal(t, time.Duration(math.MaxInt64), pJitter.jitter(math.Inf(1), 0.5))
+}
