@@ -300,15 +300,23 @@ Constructor: require API key; dual base URLs; default network `mainnet`; optiona
 ## 6. Errors (semantic)
 
 Gateway HTTP errors map the same way in every SDK. The base error always
-carries status, message (`error` field of the body) and raw body.
+carries status, message (`error` field of the body), code (`code` field of
+the body, empty when absent) and raw body.
 
 | Gateway status | Go | Meaning |
 |----------------|----|---------|
-| 401 | `ErrUnauthorized` | missing, invalid or revoked API key |
 | 402 | `ErrInsufficientBalance` | balance too low (history minimum, per-call price, spend limit) |
-| 404 | `ErrTopicNotFound` | unknown topic. The gateway returns 503 for unknown topics today and is moving to 404; SDKs map 404 regardless. |
-| 429 | `ErrRateLimited` + `*RateLimitError{RetryAfter}` | rate limited; `Retry-After` header in seconds |
-| anything else | `*APIError` | |
+| 404 on a topic route, `code` is `topic_not_found` or absent | `ErrTopicNotFound` | unknown topic. Topic routes: latest inference, history. The gateway returns 503 for unknown topics today and is moving to 404; SDKs map 404 regardless. |
+| 429 | `ErrRateLimited` + `*RateLimitError{RetryAfter}` | rate limited. `RetryAfter` is the `Retry-After` header (seconds), else the body's `retry_after` (seconds), else zero. |
+| 401, 404 from `/topics`, 404 with any other `code`, anything else | `*APIError` | 401: missing, invalid or revoked key. 404 on `/topics`: disabled or invalid network. |
+
+Error bodies are `{"error": "...", "code": "..."}`, plus `retry_after`
+(seconds) on 429. SDKs expose `code` and tolerate its absence. 404 codes that
+stay a plain `APIError` even on topic routes: `network_not_enabled`,
+`invalid_network`, `network_not_supported`, `invalid_topic_id`.
+
+`X-RateLimit-Limit` is the rate-limit bucket capacity (currently 60), not a
+requests-per-second figure. The SDKs do not read it.
 
 Go: every gateway error matches `errors.As(err, &*APIError)`; the sentinels
 match with `errors.Is`. Atlas errors are plain `*APIError` with no sentinel.
@@ -320,7 +328,7 @@ Other sentinels:
 
 | Sentinel / kind | When |
 |-----------------|------|
-| Topic not found | id missing from catalog (`GetTopic`), or gateway 404 |
+| Topic not found | id missing from catalog (`GetTopic`), or gateway 404 on a topic route |
 | Dataset not found | ticker search empty |
 | Ambiguous ticker | multiple datasets, no unique 1m pick |
 

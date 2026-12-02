@@ -216,14 +216,20 @@ func WithLogger(logger zerolog.Logger) APIClientOption {
 
 // APIError is a non-2xx HTTP response from Forge Gateway or Atlas.
 //
-// For gateway responses, an APIError also matches one of the status sentinels
-// under errors.Is: 401 ErrUnauthorized, 402 ErrInsufficientBalance,
-// 404 ErrTopicNotFound, 429 ErrRateLimited. A 429 is returned as a
-// *RateLimitError, which wraps the *APIError.
+// For gateway responses, an APIError also matches a status sentinel under
+// errors.Is: 402 ErrInsufficientBalance, 429 ErrRateLimited, and 404
+// ErrTopicNotFound on topic routes (GetNetworkInference,
+// GetHistoricalInferences). A 429 is returned as a *RateLimitError, which
+// wraps the *APIError. Other statuses, 401 included, are a plain *APIError.
 type APIError struct {
 	StatusCode int
-	Message    string
-	Body       string
+	// Message is the "error" field of the response body, if any.
+	Message string
+	// Code is the machine-readable "code" field of the response body (for
+	// example "topic_not_found", "network_not_enabled", "invalid_network",
+	// "network_not_supported" or "invalid_topic_id"), or "" when absent.
+	Code string
+	Body string
 
 	sentinel error // status sentinel matched by errors.Is, or nil
 }
@@ -239,8 +245,8 @@ func (e *APIError) Error() string {
 // and the others work through *APIError.
 func (e *APIError) Unwrap() error { return e.sentinel }
 
-// RateLimitError is a gateway 429. RetryAfter is the server's Retry-After
-// header, or zero when the header is missing or cannot be parsed. It matches
+// RateLimitError is a gateway 429. RetryAfter comes from the Retry-After
+// header, else from the body's retry_after seconds, else zero. It matches
 // ErrRateLimited under errors.Is, and errors.As still finds the *APIError.
 type RateLimitError struct {
 	*APIError
@@ -255,16 +261,16 @@ func (e *RateLimitError) Error() string {
 func (e *RateLimitError) Unwrap() error { return e.APIError }
 
 var (
-	// ErrUnauthorized matches gateway 401 responses (missing, invalid or revoked API key).
-	ErrUnauthorized = errors.Sentinel("unauthorized", errors.ErrUnauthorized)
-
 	// ErrInsufficientBalance matches gateway 402 responses: the account balance
 	// is too low for the call (for historical inference, below the minimum
 	// balance; for latest inference, below the per-call price or spend limit).
 	ErrInsufficientBalance = errors.Sentinel("insufficient balance")
 
 	// ErrTopicNotFound is returned by GetTopic when the id is absent from the
-	// catalog, and matches gateway 404 responses.
+	// catalog, and matches gateway 404 responses from topic routes
+	// (GetNetworkInference, GetHistoricalInferences) whose body code is
+	// "topic_not_found" or absent. Any other 404 code, and a 404 from
+	// GetTopics, is a plain *APIError.
 	ErrTopicNotFound = errors.Sentinel("topic not found", errors.ErrNotFound)
 
 	// ErrRateLimited matches gateway 429 responses. Use errors.As with a
@@ -272,20 +278,51 @@ var (
 	ErrRateLimited = errors.Sentinel("rate limited", errors.ErrTooManyRequests)
 )
 
-// gatewayStatusSentinel returns the sentinel a gateway status maps to, or nil.
-func gatewayStatusSentinel(code int) error {
-	switch code {
-	case http.StatusUnauthorized:
-		return ErrUnauthorized
-	case http.StatusPaymentRequired:
+// gatewayCodeTopicNotFound is the gateway error body code for an unknown
+// topic. Other 404 codes (network_not_enabled, invalid_network,
+// network_not_supported, invalid_topic_id) stay a plain *APIError.
+const gatewayCodeTopicNotFound = "topic_not_found"
+
+// errorScope says which status sentinels a route's errors may carry.
+type errorScope int
+
+const (
+	// errorScopePlain: no sentinels (Atlas).
+	errorScopePlain errorScope = iota
+	// errorScopeGateway: gateway route not tied to one topic (e.g. /topics).
+	errorScopeGateway
+	// errorScopeGatewayTopic: gateway route for one topic; 404 means the topic.
+	errorScopeGatewayTopic
+)
+
+// gatewayStatusSentinel returns the sentinel a gateway error maps to, or nil.
+func gatewayStatusSentinel(scope errorScope, status int, code string) error {
+	switch {
+	case scope == errorScopePlain:
+		return nil
+	case status == http.StatusPaymentRequired:
 		return ErrInsufficientBalance
-	case http.StatusNotFound:
-		return ErrTopicNotFound
-	case http.StatusTooManyRequests:
+	case status == http.StatusTooManyRequests:
 		return ErrRateLimited
+	case status == http.StatusNotFound &&
+		scope == errorScopeGatewayTopic &&
+		(code == "" || code == gatewayCodeTopicNotFound):
+		return ErrTopicNotFound
 	default:
 		return nil
 	}
+}
+
+// rateLimitRetryAfter prefers the Retry-After header and falls back to the
+// body's retry_after seconds when the header is missing or unparseable.
+func rateLimitRetryAfter(header string, bodySeconds *int64) time.Duration {
+	if d := parseRetryAfter(header); d > 0 {
+		return d
+	}
+	if bodySeconds != nil && *bodySeconds > 0 {
+		return time.Duration(*bodySeconds) * time.Second
+	}
+	return 0
 }
 
 // ErrDatasetNotFound is returned when a ticker/dataset cannot be resolved in Atlas.
@@ -297,6 +334,9 @@ var ErrAmbiguousTicker = errors.Sentinel("ambiguous ticker", errors.ErrBadReques
 
 type gatewayErrorBody struct {
 	Error string `json:"error"`
+	Code  string `json:"code"`
+	// RetryAfter is the 429 body's retry delay in seconds.
+	RetryAfter *int64 `json:"retry_after"`
 }
 
 type authStyle int
@@ -338,12 +378,18 @@ func (c *apiClient) setAuth(req *http.Request, style authStyle) {
 	}
 }
 
+// doJSON calls a gateway route that is not tied to one topic.
 func (c *apiClient) doJSON(ctx context.Context, methodName, method, reqURL string, dest any) error {
-	return c.doJSONWithAuth(ctx, methodName, method, reqURL, c.url, dest, authGatewayBearer)
+	return c.doJSONWithAuth(ctx, methodName, method, reqURL, c.url, dest, authGatewayBearer, errorScopeGateway)
+}
+
+// doTopicJSON calls a gateway route for one topic, where 404 means the topic.
+func (c *apiClient) doTopicJSON(ctx context.Context, methodName, method, reqURL string, dest any) error {
+	return c.doJSONWithAuth(ctx, methodName, method, reqURL, c.url, dest, authGatewayBearer, errorScopeGatewayTopic)
 }
 
 func (c *apiClient) doDataJSON(ctx context.Context, methodName, method, reqURL string, dest any) error {
-	return c.doJSONWithAuth(ctx, methodName, method, reqURL, c.dataURL, dest, authDataAPIKey)
+	return c.doJSONWithAuth(ctx, methodName, method, reqURL, c.dataURL, dest, authDataAPIKey, errorScopePlain)
 }
 
 func (c *apiClient) doJSONWithAuth(
@@ -351,6 +397,7 @@ func (c *apiClient) doJSONWithAuth(
 	methodName, method, reqURL, endpoint string,
 	dest any,
 	style authStyle,
+	scope errorScope,
 ) (err error) {
 	start := time.Now()
 	outcome := "success"
@@ -394,17 +441,15 @@ func (c *apiClient) doJSONWithAuth(
 		apiErr := &APIError{
 			StatusCode: resp.StatusCode,
 			Message:    ge.Error,
+			Code:       ge.Code,
 			Body:       string(body),
+			sentinel:   gatewayStatusSentinel(scope, resp.StatusCode, ge.Code),
 		}
-		// Status sentinels describe gateway routes; Atlas errors stay plain.
 		var httpErr error = apiErr
-		if style == authGatewayBearer {
-			apiErr.sentinel = gatewayStatusSentinel(resp.StatusCode)
-			if resp.StatusCode == http.StatusTooManyRequests {
-				httpErr = &RateLimitError{
-					APIError:   apiErr,
-					RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
-				}
+		if scope != errorScopePlain && resp.StatusCode == http.StatusTooManyRequests {
+			httpErr = &RateLimitError{
+				APIError:   apiErr,
+				RetryAfter: rateLimitRetryAfter(resp.Header.Get("Retry-After"), ge.RetryAfter),
 			}
 		}
 		// Debug: callers / higher methods may log the returned error at Error.

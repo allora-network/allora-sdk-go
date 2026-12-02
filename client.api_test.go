@@ -354,23 +354,30 @@ func TestGetNetworkInferenceMapsHTTPErrors(t *testing.T) {
 }
 
 func TestGatewayStatusErrorMapping(t *testing.T) {
-	sentinels := []error{ErrUnauthorized, ErrInsufficientBalance, ErrTopicNotFound, ErrRateLimited}
+	sentinels := []error{ErrInsufficientBalance, ErrTopicNotFound, ErrRateLimited}
 	cases := []struct {
+		name      string
 		status    int
 		body      string
 		want      error // nil: plain *APIError, no sentinel
+		code      string
 		retryable bool
 	}{
-		{http.StatusUnauthorized, `{"error":"missing or invalid api key"}`, ErrUnauthorized, false},
-		{http.StatusPaymentRequired, `{"error":"insufficient balance for historical access"}`, ErrInsufficientBalance, false},
-		{http.StatusNotFound, `{"error":"topic not found"}`, ErrTopicNotFound, false},
-		{http.StatusTooManyRequests, `{"error":"rate limit exceeded","retry_after":7}`, ErrRateLimited, true},
-		{http.StatusBadRequest, `{"error":"limit must be a positive integer"}`, nil, false},
-		{http.StatusForbidden, `{"error":"forbidden"}`, nil, false},
-		{http.StatusServiceUnavailable, `{"error":"inference cache not ready"}`, nil, true},
+		{"401 plain", http.StatusUnauthorized, `{"error":"missing or invalid api key"}`, nil, "", false},
+		{"402", http.StatusPaymentRequired, `{"error":"insufficient balance for historical access"}`, ErrInsufficientBalance, "", false},
+		{"404 no code", http.StatusNotFound, `{"error":"topic not found"}`, ErrTopicNotFound, "", false},
+		{"404 topic_not_found", http.StatusNotFound, `{"error":"topic not found","code":"topic_not_found"}`, ErrTopicNotFound, "topic_not_found", false},
+		{"404 network_not_enabled", http.StatusNotFound, `{"error":"network not enabled","code":"network_not_enabled"}`, nil, "network_not_enabled", false},
+		{"404 invalid_network", http.StatusNotFound, `{"error":"invalid network","code":"invalid_network"}`, nil, "invalid_network", false},
+		{"404 network_not_supported", http.StatusNotFound, `{"error":"network not supported","code":"network_not_supported"}`, nil, "network_not_supported", false},
+		{"404 invalid_topic_id", http.StatusNotFound, `{"error":"invalid topic_id","code":"invalid_topic_id"}`, nil, "invalid_topic_id", false},
+		{"429", http.StatusTooManyRequests, `{"error":"rate limit exceeded","code":"rate_limited","retry_after":3}`, ErrRateLimited, "rate_limited", true},
+		{"400", http.StatusBadRequest, `{"error":"limit must be a positive integer"}`, nil, "", false},
+		{"403", http.StatusForbidden, `{"error":"forbidden"}`, nil, "", false},
+		{"503", http.StatusServiceUnavailable, `{"error":"inference cache not ready"}`, nil, "", true},
 	}
 	for _, tc := range cases {
-		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.status == http.StatusTooManyRequests {
 					w.Header().Set("Retry-After", "7")
@@ -381,26 +388,94 @@ func TestGatewayStatusErrorMapping(t *testing.T) {
 			defer srv.Close()
 
 			client := testClient(t, srv.URL, "http://data.example/api")
-			_, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{})
-			require.Error(t, err)
-
-			var apiErr *APIError
-			require.ErrorAs(t, err, &apiErr)
-			require.Equal(t, tc.status, apiErr.StatusCode)
-			require.Equal(t, tc.retryable, errors.IsRetryable(err))
-			for _, s := range sentinels {
-				require.Equal(t, s == tc.want, errors.Is(err, s), "errors.Is(err, %v)", s)
+			calls := map[string]func() error{
+				"GetHistoricalInferences": func() error {
+					_, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{})
+					return err
+				},
+				"GetNetworkInference": func() error {
+					_, err := client.GetNetworkInference(context.Background(), 42)
+					return err
+				},
 			}
+			for name, call := range calls {
+				err := call()
+				require.Error(t, err, name)
 
-			var rlErr *RateLimitError
-			if tc.status == http.StatusTooManyRequests {
-				require.ErrorAs(t, err, &rlErr)
-				require.Equal(t, 7*time.Second, rlErr.RetryAfter)
-			} else {
-				require.False(t, errors.As(err, &rlErr))
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr, name)
+				require.Equal(t, tc.status, apiErr.StatusCode, name)
+				require.Equal(t, tc.code, apiErr.Code, name)
+				require.Equal(t, tc.retryable, errors.IsRetryable(err), name)
+				for _, s := range sentinels {
+					require.Equal(t, s == tc.want, errors.Is(err, s), "%s: errors.Is(err, %v)", name, s)
+				}
+
+				var rlErr *RateLimitError
+				if tc.status == http.StatusTooManyRequests {
+					require.ErrorAs(t, err, &rlErr, name)
+					require.Equal(t, 7*time.Second, rlErr.RetryAfter, name)
+				} else {
+					require.False(t, errors.As(err, &rlErr), name)
+				}
 			}
 		})
 	}
+}
+
+func TestRateLimitRetryAfterFallsBackToBody(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string
+		body   string
+		want   time.Duration
+	}{
+		{"header wins", "7", `{"error":"rate limit exceeded","retry_after":3}`, 7 * time.Second},
+		{"body when header missing", "", `{"error":"rate limit exceeded","retry_after":3}`, 3 * time.Second},
+		{"body when header unparseable", "soon", `{"error":"rate limit exceeded","retry_after":3}`, 3 * time.Second},
+		{"neither", "", `{"error":"rate limit exceeded"}`, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.header != "" {
+					w.Header().Set("Retry-After", tc.header)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			client := testClient(t, srv.URL, "http://data.example/api")
+			_, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{})
+			var rlErr *RateLimitError
+			require.ErrorAs(t, err, &rlErr)
+			require.Equal(t, tc.want, rlErr.RetryAfter)
+		})
+	}
+}
+
+func TestTopicsRoute404IsPlainAPIError(t *testing.T) {
+	// A disabled or invalid network shows up as a 404 on /topics; that is not
+	// a missing topic.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"network not enabled"}`))
+	}))
+	defer srv.Close()
+
+	client := testClient(t, srv.URL, "http://data.example/api")
+	for _, err := range client.GetTopics() {
+		require.Error(t, err)
+		var apiErr *APIError
+		require.ErrorAs(t, err, &apiErr)
+		require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+		require.NotErrorIs(t, err, ErrTopicNotFound)
+	}
+
+	_, err := client.GetTopic(42)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrTopicNotFound)
 }
 
 func TestDataAPIErrorsCarryNoGatewaySentinels(t *testing.T) {

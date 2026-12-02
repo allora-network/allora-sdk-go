@@ -140,7 +140,7 @@ func (c *apiClient) GetNetworkInference(ctx context.Context, topicID uint64) (*N
 	}
 
 	var inf NetworkInference
-	if err := c.doJSON(ctx, "GetNetworkInference", http.MethodGet, reqURL, &inf); err != nil {
+	if err := c.doTopicJSON(ctx, "GetNetworkInference", http.MethodGet, reqURL, &inf); err != nil {
 		return nil, err
 	}
 	return &inf, nil
@@ -149,8 +149,9 @@ func (c *apiClient) GetNetworkInference(ctx context.Context, topicID uint64) (*N
 // HistoricalInferencesQuery selects one page of GetHistoricalInferences.
 // The zero value asks for the first page at the gateway's default page size.
 type HistoricalInferencesQuery struct {
-	// Limit is the page size, sent as the "limit" query param. Zero leaves it
-	// to the gateway default; the gateway also caps it at its maximum.
+	// Limit is the page size, sent as the "limit" query param. Zero means
+	// unset and leaves it to the gateway default; a negative value is an
+	// error. The gateway caps it at its maximum.
 	Limit int
 	// Cursor is the previous page's Pagination.NextCursor, sent as the
 	// "cursor" query param. Empty starts at the newest row the gateway serves.
@@ -203,7 +204,7 @@ func (c *apiClient) GetHistoricalInferences(
 	q HistoricalInferencesQuery,
 ) (*HistoricalInferences, error) {
 	if q.Limit < 0 {
-		return nil, errors.Errorf("limit must not be negative (got %d)", q.Limit)
+		return nil, errors.Errorf("limit must be positive when set (got %d)", q.Limit)
 	}
 	query := map[string]string{}
 	if q.Limit > 0 {
@@ -220,7 +221,7 @@ func (c *apiClient) GetHistoricalInferences(
 	}
 
 	var page HistoricalInferences
-	if err := c.doJSON(ctx, "GetHistoricalInferences", http.MethodGet, reqURL, &page); err != nil {
+	if err := c.doTopicJSON(ctx, "GetHistoricalInferences", http.MethodGet, reqURL, &page); err != nil {
 		return nil, err
 	}
 	return &page, nil
