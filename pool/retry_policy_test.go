@@ -235,7 +235,7 @@ func TestExpDelayGrowsWithAttempt(t *testing.T) {
 			"attempt %d must back off for longer than attempt %d", attempt, attempt-1)
 		prev = next
 	}
-	require.LessOrEqual(t, prev, mgr.maxDelay,
+	require.LessOrEqual(t, prev, mgr.failover.Max,
 		"the backoff must stay within the configured maximum")
 }
 

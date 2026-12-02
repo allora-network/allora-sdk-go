@@ -1,19 +1,15 @@
 package allora
 
 import (
-	"io"
-	"math"
-	"math/rand"
-	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/brynbellomy/go-utils/errors"
 	"github.com/rs/zerolog"
+
+	"github.com/allora-network/allora-sdk-go/internal/backoff"
 )
 
 // BackoffTransport retries idempotent requests with exponential backoff.
@@ -27,6 +23,8 @@ type BackoffTransport struct {
 	logger       *zerolog.Logger
 }
 
+// The delay defaults are backoff.HTTPRetryPolicy (a test pins that they
+// match); they stay constants because the options set the fields directly.
 const (
 	defaultBaseDelay   = 1 * time.Second
 	defaultMaxDelay    = 30 * time.Second
@@ -69,7 +67,7 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		maxAttempts = defaultMaxAttempts
 	}
 
-	nextDelay := baseDelay
+	policy := backoff.Policy{Base: baseDelay, Max: maxDelay, JitterFrac: jitterFrac}
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		attemptReq := req.Clone(req.Context())
@@ -132,19 +130,13 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			_ = resp.Body.Close()
 		}
 
-		sleep := nextDelay
-		honorServerDelay := retryAfter > 0
-		if honorServerDelay {
-			sleep = retryAfter
-		}
-		if jitterFrac > 0 {
-			jf := (rand.Float64()*2 - 1) * jitterFrac
-			factor := math.Max(0, 1+jf)
-			sleep = time.Duration(float64(sleep) * factor)
-		}
-		// Cap exponential backoff; do not cap a server-requested Retry-After.
-		if !honorServerDelay && sleep > maxDelay {
-			sleep = maxDelay
+		// A server Retry-After replaces the exponential delay. Both get
+		// jitter; only the exponential delay is limited to maxDelay.
+		var sleep time.Duration
+		if retryAfter > 0 {
+			sleep = policy.Jitter(retryAfter)
+		} else {
+			sleep = policy.CappedDelay(attempt)
 		}
 
 		log := zerolog.Nop()
@@ -166,11 +158,6 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 				<-timer.C
 			}
 			return nil, req.Context().Err()
-		}
-
-		nextDelay *= 2
-		if nextDelay > maxDelay {
-			nextDelay = maxDelay
 		}
 	}
 
@@ -209,13 +196,10 @@ func resetBody(r *http.Request) error {
 	return nil
 }
 
-// isRetryableStatus reports HTTP statuses the transport may retry.
-// Includes 408, 429, and all 5xx (including 503).
+// isRetryableStatus reports HTTP statuses the transport may retry:
+// 408, 429 and every 5xx. See backoff.RetryableStatus.
 func isRetryableStatus(code int) bool {
-	if code == http.StatusTooManyRequests || code == http.StatusRequestTimeout {
-		return true
-	}
-	return code >= 500
+	return backoff.RetryableStatus(code)
 }
 
 // classifyTransportError annotates an error returned by a round trip of req
@@ -247,12 +231,7 @@ func classifyTransportError(req *http.Request, err error) error {
 }
 
 func isTransient(err error) bool {
-	if errors.OneOf(err, syscall.ECONNREFUSED, syscall.ECONNRESET,
-		io.EOF, io.ErrUnexpectedEOF, net.ErrClosed) {
-		return true
-	}
-	ne, ok := errors.AsType[net.Error](err)
-	return ok && ne.Timeout()
+	return backoff.IsTransient(err)
 }
 
 // isCallerTransportError reports config/request-construction failures (bad
@@ -268,19 +247,5 @@ func isCallerTransportError(err error) bool {
 }
 
 func parseRetryAfter(ra string) time.Duration {
-	ra = strings.TrimSpace(ra)
-	if ra == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(ra); err == nil {
-		d := time.Until(t)
-		if d < 0 {
-			return 0
-		}
-		return d
-	}
-	return 0
+	return backoff.ParseRetryAfter(ra)
 }

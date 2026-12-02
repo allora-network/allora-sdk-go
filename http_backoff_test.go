@@ -13,6 +13,8 @@ import (
 
 	"github.com/brynbellomy/go-utils/errors"
 	"github.com/stretchr/testify/require"
+
+	"github.com/allora-network/allora-sdk-go/internal/backoff"
 )
 
 func testBackoff(rt http.RoundTripper) *BackoffTransport {
@@ -169,4 +171,18 @@ func TestClassifyTransportError(t *testing.T) {
 	require.False(t, errors.IsRetryable(classified))
 	require.Equal(t, errors.FaultCaller, errors.GetFault(classified),
 		"caller cancel must not be attributed FaultUpstream")
+}
+
+func TestBackoffDefaultsAreHTTPRetryPolicy(t *testing.T) {
+	require.Equal(t, backoff.HTTPRetryPolicy, backoff.Policy{
+		Base:       defaultBaseDelay,
+		Max:        defaultMaxDelay,
+		JitterFrac: defaultJitterFrac,
+	})
+	bt, ok := NewBackoffTransport(nil).(*BackoffTransport)
+	require.True(t, ok)
+	require.Equal(t, defaultBaseDelay, bt.baseDelay)
+	require.Equal(t, defaultMaxDelay, bt.maxDelay)
+	require.Equal(t, defaultJitterFrac, bt.jitterFrac)
+	require.Equal(t, defaultMaxAttempts, bt.maxAttempts)
 }
