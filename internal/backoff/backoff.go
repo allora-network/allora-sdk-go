@@ -120,12 +120,12 @@ func (p Policy) jitter(d, r float64) time.Duration {
 }
 
 // RetryableStatus reports whether an HTTP status is worth retrying on the
-// same endpoint: 408 Request Timeout, 429 Too Many Requests, and every 5xx.
+// same endpoint: 408 Request Timeout, 429 Too Many Requests, and every 5xx (500-599).
 func RetryableStatus(code int) bool {
 	if code == http.StatusTooManyRequests || code == http.StatusRequestTimeout {
 		return true
 	}
-	return code >= 500
+	return code >= 500 && code <= 599
 }
 
 // ParseRetryAfter parses a Retry-After header value: either whole seconds or

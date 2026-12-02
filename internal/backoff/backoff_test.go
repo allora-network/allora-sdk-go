@@ -229,9 +229,11 @@ func TestPublicDelaysStayInBand(t *testing.T) {
 func TestRetryableStatusTable(t *testing.T) {
 	want := map[int]bool{http.StatusRequestTimeout: true, http.StatusTooManyRequests: true}
 	for code := 100; code <= 599; code++ {
-		require.Equal(t, want[code] || code >= 500, RetryableStatus(code), "status %d", code)
+		require.Equal(t, want[code] || (code >= 500 && code <= 599), RetryableStatus(code), "status %d", code)
 	}
-	for _, code := range []int{400, 401, 402, 403, 404, 409, 422} {
+	require.True(t, RetryableStatus(500), "status 500")
+	require.True(t, RetryableStatus(599), "status 599")
+	for _, code := range []int{-1, 0, 99, 400, 401, 402, 403, 404, 409, 422, 600, 601, 999} {
 		require.False(t, RetryableStatus(code), "status %d", code)
 	}
 }
