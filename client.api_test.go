@@ -3,6 +3,7 @@ package allora
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -448,7 +449,8 @@ func TestGatewayStatusErrorMappingComposition(t *testing.T) {
 	})
 }
 
-func TestRateLimitRetryAfterFallsBackToBody(t *testing.T) {
+func runRateLimitRetryAfterCases(t *testing.T, makeClient func(t *testing.T, h http.HandlerFunc) *apiClient) {
+	t.Helper()
 	cases := []struct {
 		name   string
 		header string
@@ -456,28 +458,72 @@ func TestRateLimitRetryAfterFallsBackToBody(t *testing.T) {
 		want   time.Duration
 	}{
 		{"header wins", "7", `{"error":"rate limit exceeded","retry_after":3}`, 7 * time.Second},
+		{"header zero overrides body", "0", `{"error":"rate limit exceeded","retry_after":30}`, 0},
+		{"past http-date overrides body", "Wed, 21 Oct 2015 07:28:00 GMT", `{"error":"rate limit exceeded","retry_after":30}`, 0},
+		{"far future http-date saturates", "Fri, 31 Dec 9999 23:59:59 GMT", `{"error":"rate limit exceeded","retry_after":3}`, time.Duration(math.MaxInt64)},
+		{"huge header saturates", "9223372036854775807", `{"error":"rate limit exceeded"}`, time.Duration(math.MaxInt64)},
+		{"huge uint header saturates", "999999999999999999999999", `{"error":"rate limit exceeded"}`, time.Duration(math.MaxInt64)},
 		{"body when header missing", "", `{"error":"rate limit exceeded","retry_after":3}`, 3 * time.Second},
+		{"float body when header missing", "", `{"error":"rate limit exceeded","retry_after":2.5}`, 2500 * time.Millisecond},
+		{"body zero", "", `{"error":"rate limit exceeded","retry_after":0}`, 0},
+		{"body negative", "", `{"error":"rate limit exceeded","retry_after":-5}`, 0},
+		{"huge body saturates", "", `{"error":"rate limit exceeded","retry_after":9223372036854775807}`, time.Duration(math.MaxInt64)},
 		{"body when header unparseable", "soon", `{"error":"rate limit exceeded","retry_after":3}`, 3 * time.Second},
+		{"body when header signed", "+5", `{"error":"rate limit exceeded","retry_after":2.5}`, 2500 * time.Millisecond},
+		{"body when header negative", "-1", `{"error":"rate limit exceeded","retry_after":2.5}`, 2500 * time.Millisecond},
+		{"body when header huge non-digits", "99999999999999999999foo", `{"error":"rate limit exceeded","retry_after":3}`, 3 * time.Second},
 		{"neither", "", `{"error":"rate limit exceeded"}`, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			client := makeClient(t, func(w http.ResponseWriter, r *http.Request) {
 				if tc.header != "" {
 					w.Header().Set("Retry-After", tc.header)
 				}
 				w.WriteHeader(http.StatusTooManyRequests)
 				_, _ = w.Write([]byte(tc.body))
-			}))
-			defer srv.Close()
-
-			client := testClient(t, srv.URL, "http://data.example/api")
+			})
 			_, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{})
 			var rlErr *RateLimitError
 			require.ErrorAs(t, err, &rlErr)
 			require.Equal(t, tc.want, rlErr.RetryAfter)
 		})
 	}
+}
+
+func TestRateLimitRetryAfterFallsBackToBody(t *testing.T) {
+	runRateLimitRetryAfterCases(t, func(t *testing.T, h http.HandlerFunc) *apiClient {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		return testClient(t, srv.URL, "http://data.example/api")
+	})
+}
+
+func TestRateLimitRetryAfterComposition(t *testing.T) {
+	runRateLimitRetryAfterCases(t, func(t *testing.T, h http.HandlerFunc) *apiClient {
+		return testClientWithHandler(t, h)
+	})
+
+	t.Run("future http-date header", func(t *testing.T) {
+		future := time.Now().Add(10 * time.Second).UTC().Format(http.TimeFormat)
+		client := testClientWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", future)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limit exceeded","retry_after":999}`))
+		})
+		_, err := client.GetHistoricalInferences(context.Background(), 42, HistoricalInferencesQuery{})
+		var rlErr *RateLimitError
+		require.ErrorAs(t, err, &rlErr)
+		require.GreaterOrEqual(t, rlErr.RetryAfter, 7*time.Second)
+		require.LessOrEqual(t, rlErr.RetryAfter, 11*time.Second)
+	})
+
+	t.Run("non-finite body floats ignored", func(t *testing.T) {
+		for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			val := v
+			require.Equal(t, time.Duration(0), rateLimitRetryAfter("", &val))
+		}
+	})
 }
 
 func TestTopicsRoute404IsPlainAPIError(t *testing.T) {

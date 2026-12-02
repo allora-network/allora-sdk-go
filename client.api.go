@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -315,16 +316,66 @@ func gatewayStatusSentinel(scope errorScope, status int, code string) error {
 	}
 }
 
-// rateLimitRetryAfter prefers the Retry-After header and falls back to the
-// body's retry_after seconds when the header is missing or unparseable.
-func rateLimitRetryAfter(header string, bodySeconds *int64) time.Duration {
-	if d := parseRetryAfter(header); d > 0 {
+const maxRetryAfterSeconds = uint64(math.MaxInt64 / int64(time.Second))
+
+// parseRetryAfterOK parses an HTTP Retry-After header (non-negative integer
+// delta-seconds or RFC HTTP-date). It returns (delay, true) when the header is
+// present and valid—including literal "0" or a past HTTP-date—and (0, false)
+// when absent or malformed. Delays exceeding math.MaxInt64 saturate to
+// math.MaxInt64.
+func parseRetryAfterOK(header string) (time.Duration, bool) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0, false
+	}
+	if isASCIIDigits(header) {
+		secs, err := strconv.ParseUint(header, 10, 64)
+		if err != nil || secs > maxRetryAfterSeconds {
+			return time.Duration(math.MaxInt64), true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(header); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0, true
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// rateLimitRetryAfter prefers a valid Retry-After header (including literal
+// "0" and past HTTP-dates) and falls back to the body's finite non-negative
+// retry_after seconds when the header is absent or unparseable.
+func rateLimitRetryAfter(header string, bodySeconds *float64) time.Duration {
+	if d, ok := parseRetryAfterOK(header); ok {
 		return d
 	}
-	if bodySeconds != nil && *bodySeconds > 0 {
-		return time.Duration(*bodySeconds) * time.Second
+	if bodySeconds == nil {
+		return 0
 	}
-	return 0
+	s := *bodySeconds
+	if math.IsNaN(s) || math.IsInf(s, 0) || s <= 0 {
+		return 0
+	}
+	ns := s * float64(time.Second)
+	if ns >= float64(math.MaxInt64) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ns)
 }
 
 // ErrDatasetNotFound is returned when a ticker/dataset cannot be resolved in Atlas.
@@ -338,7 +389,7 @@ type gatewayErrorBody struct {
 	Error string `json:"error"`
 	Code  string `json:"code"`
 	// RetryAfter is the 429 body's retry delay in seconds.
-	RetryAfter *int64 `json:"retry_after"`
+	RetryAfter *float64 `json:"retry_after"`
 }
 
 type authStyle int
