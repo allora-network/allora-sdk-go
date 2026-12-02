@@ -317,8 +317,9 @@ that stay a plain `APIError` even on topic routes: code-less 404s (e.g.
 `X-RateLimit-Limit` is the rate-limit bucket capacity (currently 60), not a
 requests-per-second figure. The SDKs do not read it.
 
-Go: every gateway error matches `errors.As(err, &*APIError)`; the sentinels
-match with `errors.Is`. Atlas errors are plain `*APIError` with no sentinel.
+Go: for non-2xx HTTP responses, declare `var apiErr *APIError` and pass
+`&apiErr` to `errors.As`; the sentinels match with `errors.Is`. Atlas errors
+are plain `*APIError` with no sentinel.
 
 Retries (optional backoff transport): only 408, 429 and 5xx, only for
 idempotent methods. Never 401, 402 or 404.
