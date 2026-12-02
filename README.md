@@ -226,8 +226,9 @@ Also on `*apiClient`: `GetCandles`, `ListDatasets`, `FindDatasetsByTicker`.
 ### Gateway errors
 
 Gateway methods return errors you can test with `errors.Is` / `errors.As`.
-`*allora.APIError` (status, message, body code, body) is always reachable with
-`errors.As`.
+For non-2xx gateway responses, `*allora.APIError` (status, message, body code,
+body) is reachable with `errors.As`; local validation and transport failures can
+return other error types.
 
 | Status | Match with |
 |--------|------------|
