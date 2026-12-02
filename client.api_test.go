@@ -34,6 +34,7 @@ func TestNewAPIClientDefaultsAndOverrides(t *testing.T) {
 	for _, key := range []string{"", "   ", "\t\n"} {
 		_, err := NewAPIClient(key)
 		require.Error(t, err, "key %q", key)
+		require.Contains(t, err.Error(), "ALLORA_API_KEY", "key %q", key)
 	}
 
 	// Prefix is no longer validated client-side; server decides.
