@@ -105,11 +105,18 @@ func (p Policy) expFloat(n int) float64 {
 	return float64(p.expInt(n))
 }
 
+// randFloat64 is the uniform [0, 1) source for jitter; overridden in tests to
+// verify zero-jitter paths do not consume the global RNG.
+var randFloat64 = rand.Float64
+
 // Delay returns Exp(n) with jitter. The jitter is applied after the Max
 // limit, so a delay can exceed Max by up to JitterFrac. This is the pool's
 // behaviour.
 func (p Policy) Delay(n int) time.Duration {
-	return p.delay(n, rand.Float64())
+	if !(p.JitterFrac > 0) {
+		return p.Exp(n)
+	}
+	return p.delay(n, randFloat64())
 }
 
 // CappedDelay returns Delay(n) limited to Max, so the jitter never pushes a
@@ -119,13 +126,22 @@ func (p Policy) Delay(n int) time.Duration {
 // delay is Base itself, not min(Base, Max). This only matters when Base > Max,
 // and the final Max limit still applies.
 func (p Policy) CappedDelay(n int) time.Duration {
-	return p.cappedDelay(n, rand.Float64())
+	if !(p.JitterFrac > 0) {
+		if n == 0 {
+			return min(p.Base, p.Max)
+		}
+		return p.Exp(n)
+	}
+	return p.cappedDelay(n, randFloat64())
 }
 
 // Jitter scales d by a factor drawn uniformly from [1-JitterFrac,
 // 1+JitterFrac], clamped at zero. It does not apply Max.
 func (p Policy) Jitter(d time.Duration) time.Duration {
-	return p.jitter(float64(d), rand.Float64())
+	if !(p.JitterFrac > 0) {
+		return d
+	}
+	return p.jitter(float64(d), randFloat64())
 }
 
 func (p Policy) delay(n int, r float64) time.Duration {

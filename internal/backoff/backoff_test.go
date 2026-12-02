@@ -324,3 +324,32 @@ func TestExpAndJitterSaturateNearMaxDuration(t *testing.T) {
 	require.Equal(t, time.Duration(0), pJitter.jitter(math.NaN(), 0.5))
 	require.Equal(t, time.Duration(math.MaxInt64), pJitter.jitter(math.Inf(1), 0.5))
 }
+
+func TestZeroJitterDoesNotConsumeRNG(t *testing.T) {
+	orig := randFloat64
+	defer func() { randFloat64 = orig }()
+
+	rng := rand.New(rand.NewSource(42))
+	ref := rand.New(rand.NewSource(42))
+	var draws int
+	randFloat64 = func() float64 {
+		draws++
+		return rng.Float64()
+	}
+
+	pZero := Policy{Base: 100 * time.Millisecond, Max: 30 * time.Second, JitterFrac: 0}
+	for _, n := range []int{-1, 0, 1, 5, 20} {
+		require.Equal(t, pZero.Exp(n), pZero.Delay(n), "Delay n=%d", n)
+		require.Equal(t, pZero.Exp(n), pZero.CappedDelay(n), "CappedDelay n=%d", n)
+	}
+	require.Equal(t, time.Second, Policy{Base: 2 * time.Second, Max: time.Second, JitterFrac: 0}.CappedDelay(0))
+	require.Equal(t, time.Duration(math.MaxInt64-1), pZero.Jitter(time.Duration(math.MaxInt64-1)))
+	require.Zero(t, draws, "zero-jitter path must not draw from RNG")
+	require.Equal(t, ref.Float64(), rng.Float64(), "RNG sequence must remain unperturbed")
+
+	pActive := Policy{Base: 100 * time.Millisecond, Max: 30 * time.Second, JitterFrac: 0.1}
+	_ = pActive.Delay(1)
+	_ = pActive.CappedDelay(1)
+	_ = pActive.Jitter(time.Second)
+	require.Equal(t, 3, draws, "non-zero JitterFrac must draw once per call")
+}
