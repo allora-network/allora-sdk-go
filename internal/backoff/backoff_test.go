@@ -353,3 +353,24 @@ func TestZeroJitterDoesNotConsumeRNG(t *testing.T) {
 	_ = pActive.Jitter(time.Second)
 	require.Equal(t, 3, draws, "non-zero JitterFrac must draw once per call")
 }
+
+func TestInvalidJitterFracNormalizedToZero(t *testing.T) {
+	orig := randFloat64
+	defer func() { randFloat64 = orig }()
+	var draws int
+	randFloat64 = func() float64 {
+		draws++
+		return 0.25
+	}
+
+	for _, jf := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.5, math.Copysign(0, -1)} {
+		p := Policy{Base: 100 * time.Millisecond, Max: 30 * time.Second, JitterFrac: jf}
+		require.Equal(t, 200*time.Millisecond, p.Delay(1), "jf=%v", jf)
+		require.Equal(t, 200*time.Millisecond, p.CappedDelay(1), "jf=%v", jf)
+		require.Equal(t, 5*time.Second, p.Jitter(5*time.Second), "jf=%v", jf)
+		require.Equal(t, 200*time.Millisecond, p.delay(1, 0), "jf=%v", jf)
+		require.Equal(t, 200*time.Millisecond, p.cappedDelay(1, 0), "jf=%v", jf)
+		require.Equal(t, 5*time.Second, p.jitter(float64(5*time.Second), 0), "jf=%v", jf)
+	}
+	require.Zero(t, draws, "invalid JitterFrac must not draw from RNG")
+}

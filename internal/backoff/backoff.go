@@ -109,11 +109,18 @@ func (p Policy) expFloat(n int) float64 {
 // verify zero-jitter paths do not consume the global RNG.
 var randFloat64 = rand.Float64
 
+func sanitizeJitterFrac(f float64) float64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0
+	}
+	return f
+}
+
 // Delay returns Exp(n) with jitter. The jitter is applied after the Max
 // limit, so a delay can exceed Max by up to JitterFrac. This is the pool's
 // behaviour.
 func (p Policy) Delay(n int) time.Duration {
-	if !(p.JitterFrac > 0) {
+	if sanitizeJitterFrac(p.JitterFrac) == 0 {
 		return p.Exp(n)
 	}
 	return p.delay(n, randFloat64())
@@ -126,7 +133,7 @@ func (p Policy) Delay(n int) time.Duration {
 // delay is Base itself, not min(Base, Max). This only matters when Base > Max,
 // and the final Max limit still applies.
 func (p Policy) CappedDelay(n int) time.Duration {
-	if !(p.JitterFrac > 0) {
+	if sanitizeJitterFrac(p.JitterFrac) == 0 {
 		if n == 0 {
 			return min(p.Base, p.Max)
 		}
@@ -138,7 +145,7 @@ func (p Policy) CappedDelay(n int) time.Duration {
 // Jitter scales d by a factor drawn uniformly from [1-JitterFrac,
 // 1+JitterFrac], clamped at zero. It does not apply Max.
 func (p Policy) Jitter(d time.Duration) time.Duration {
-	if !(p.JitterFrac > 0) {
+	if sanitizeJitterFrac(p.JitterFrac) == 0 {
 		return d
 	}
 	return p.jitter(float64(d), randFloat64())
@@ -158,7 +165,10 @@ func (p Policy) cappedDelay(n int, r float64) time.Duration {
 
 // jitter applies the jitter for one uniform draw r in [0, 1).
 func (p Policy) jitter(d, r float64) time.Duration {
-	frac := max(p.JitterFrac, 0)
+	frac := sanitizeJitterFrac(p.JitterFrac)
+	if frac == 0 {
+		return durationFromFloat(d)
+	}
 	factor := math.Max(0, 1+(r*2-1)*frac)
 	return durationFromFloat(d * factor)
 }

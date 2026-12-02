@@ -1,6 +1,7 @@
 package allora
 
 import (
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -59,7 +60,7 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		maxDelay = defaultMaxDelay
 	}
 	jitterFrac := bt.jitterFrac
-	if jitterFrac < 0 {
+	if math.IsNaN(jitterFrac) || math.IsInf(jitterFrac, 0) || jitterFrac <= 0 {
 		jitterFrac = 0
 	}
 	maxAttempts := bt.maxAttempts

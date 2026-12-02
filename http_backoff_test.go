@@ -3,6 +3,7 @@ package allora
 import (
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -185,4 +186,51 @@ func TestBackoffDefaultsAreHTTPRetryPolicy(t *testing.T) {
 	require.Equal(t, defaultMaxDelay, bt.maxDelay)
 	require.Equal(t, defaultJitterFrac, bt.jitterFrac)
 	require.Equal(t, defaultMaxAttempts, bt.maxAttempts)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestBackoffWithInvalidJitterFracPreservesNominalDelay(t *testing.T) {
+	for _, jf := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.5} {
+		var hits atomic.Int32
+		client, err := NewAPIClient("test-key",
+			WithHTTPClient(&http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if hits.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("busy")),
+							Request:    r,
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("ok")),
+						Request:    r,
+					}, nil
+				}),
+			}),
+			WithBackoff(20*time.Millisecond, 50*time.Millisecond, jf),
+		)
+		require.NoError(t, err)
+
+		req, err := http.NewRequest(http.MethodGet, "http://example.invalid/test", nil)
+		require.NoError(t, err)
+
+		start := time.Now()
+		resp, err := client.httpClient.Do(req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, int32(2), hits.Load())
+		require.GreaterOrEqual(t, elapsed, 15*time.Millisecond, "jf=%v must not collapse retry delay to zero", jf)
+	}
 }
