@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -387,10 +388,10 @@ func TestBackoff429BodyRetryAfterFallback(t *testing.T) {
 	})
 
 	t.Run("overflow retry_after clamps to MaxInt64", func(t *testing.T) {
-		d, ok := read429RetryAfter(&http.Response{
+		d, ok := read429RetryAfter(context.Background(), &http.Response{
 			StatusCode: http.StatusTooManyRequests,
 			Body:       io.NopCloser(strings.NewReader(`{"retry_after":1e20}`)),
-		})
+		}, defaultRetryAfterReadTimeout)
 		require.True(t, ok)
 		require.Equal(t, time.Duration(math.MaxInt64), d)
 	})
@@ -561,5 +562,163 @@ func TestBackoffSkipsSleepPastContextDeadline(t *testing.T) {
 		_ = resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		require.Equal(t, int32(2), hits.Load())
+	})
+}
+
+type stalledReadCloser struct {
+	partial     []byte
+	offset      int
+	readBlocked chan struct{}
+	blockOnce   sync.Once
+	closed      chan struct{}
+	closeOnce   sync.Once
+	closeCalls  atomic.Int32
+}
+
+func newStalledReadCloser(partial string) *stalledReadCloser {
+	return &stalledReadCloser{
+		partial:     []byte(partial),
+		readBlocked: make(chan struct{}),
+		closed:      make(chan struct{}),
+	}
+}
+
+func (s *stalledReadCloser) Read(p []byte) (int, error) {
+	if s.offset < len(s.partial) {
+		n := copy(p, s.partial[s.offset:])
+		s.offset += n
+		return n, nil
+	}
+	s.blockOnce.Do(func() { close(s.readBlocked) })
+	<-s.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (s *stalledReadCloser) Close() error {
+	s.closeCalls.Add(1)
+	s.closeOnce.Do(func() { close(s.closed) })
+	return nil
+}
+
+func TestBackoff429StalledBodyReadTimeout(t *testing.T) {
+	t.Run("stalled partial JSON times out, closes body, and retries", func(t *testing.T) {
+		var hits atomic.Int32
+		stalled := newStalledReadCloser(`{"retry_after":`)
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if hits.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     make(http.Header),
+						Body:       stalled,
+						Request:    r,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("ok")),
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:             5 * time.Millisecond,
+			maxDelay:              10 * time.Millisecond,
+			jitterFrac:            0,
+			maxAttempts:           2,
+			retryAfterReadTimeout: 20 * time.Millisecond,
+		}
+
+		req, err := http.NewRequest(http.MethodGet, "http://example.invalid/429", nil)
+		require.NoError(t, err)
+
+		start := time.Now()
+		resp, err := (&http.Client{Transport: bt}).Do(req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, int32(2), hits.Load())
+		require.Equal(t, int32(1), stalled.closeCalls.Load())
+		require.Less(t, elapsed, 2*time.Second)
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "ok", string(body))
+	})
+
+	t.Run("stalled partial JSON aborts promptly on context cancel", func(t *testing.T) {
+		var hits atomic.Int32
+		stalled := newStalledReadCloser(`{"retry_after":`)
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     make(http.Header),
+					Body:       stalled,
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:             time.Second,
+			maxDelay:              time.Second,
+			jitterFrac:            0,
+			maxAttempts:           3,
+			retryAfterReadTimeout: 5 * time.Second,
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-stalled.readBlocked
+			cancel()
+		}()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/429", nil)
+		require.NoError(t, err)
+
+		_, err = (&http.Client{Transport: bt}).Do(req)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int32(1), hits.Load())
+		require.Equal(t, int32(1), stalled.closeCalls.Load())
+	})
+
+	t.Run("stalled body returning response past deadline preserves partial prefix and does not hang", func(t *testing.T) {
+		var hits atomic.Int32
+		const partial = `{"retry_after":`
+		stalled := newStalledReadCloser(partial)
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     make(http.Header),
+					Body:       stalled,
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:             30 * time.Second,
+			maxDelay:              30 * time.Second,
+			jitterFrac:            0,
+			maxAttempts:           2,
+			retryAfterReadTimeout: 20 * time.Millisecond,
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/429", nil)
+		require.NoError(t, err)
+
+		resp, err := (&http.Client{Transport: bt}).Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+		require.Equal(t, int32(1), hits.Load())
+		body, readErr := io.ReadAll(resp.Body)
+		require.ErrorIs(t, readErr, io.ErrClosedPipe)
+		require.Equal(t, partial, string(body))
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, int32(1), stalled.closeCalls.Load())
 	})
 }

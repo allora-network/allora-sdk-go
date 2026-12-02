@@ -2,12 +2,14 @@ package allora
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/brynbellomy/go-utils/errors"
@@ -19,32 +21,35 @@ import (
 // BackoffTransport retries idempotent requests with exponential backoff.
 // logger is a pointer so WithLogger applied after WithDefaultBackoff still works.
 type BackoffTransport struct {
-	roundTripper http.RoundTripper
-	baseDelay    time.Duration
-	maxDelay     time.Duration
-	jitterFrac   float64
-	maxAttempts  int
-	logger       *zerolog.Logger
+	roundTripper          http.RoundTripper
+	baseDelay             time.Duration
+	maxDelay              time.Duration
+	jitterFrac            float64
+	maxAttempts           int
+	retryAfterReadTimeout time.Duration
+	logger                *zerolog.Logger
 }
 
 // The delay defaults are backoff.HTTPRetryPolicy (a test pins that they
 // match); they stay constants because the options set the fields directly.
 const (
-	defaultBaseDelay   = 1 * time.Second
-	defaultMaxDelay    = 30 * time.Second
-	defaultJitterFrac  = 0.1
-	defaultMaxAttempts = 5
+	defaultBaseDelay             = 1 * time.Second
+	defaultMaxDelay              = 30 * time.Second
+	defaultJitterFrac            = 0.1
+	defaultMaxAttempts           = 5
+	defaultRetryAfterReadTimeout = 500 * time.Millisecond
 )
 
 func NewBackoffTransport(roundTripper http.RoundTripper) http.RoundTripper {
 	nop := zerolog.Nop()
 	return &BackoffTransport{
-		roundTripper: roundTripper,
-		baseDelay:    defaultBaseDelay,
-		maxDelay:     defaultMaxDelay,
-		jitterFrac:   defaultJitterFrac,
-		maxAttempts:  defaultMaxAttempts,
-		logger:       &nop,
+		roundTripper:          roundTripper,
+		baseDelay:             defaultBaseDelay,
+		maxDelay:              defaultMaxDelay,
+		jitterFrac:            defaultJitterFrac,
+		maxAttempts:           defaultMaxAttempts,
+		retryAfterReadTimeout: defaultRetryAfterReadTimeout,
+		logger:                &nop,
 	}
 }
 
@@ -69,6 +74,10 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	maxAttempts := bt.maxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = defaultMaxAttempts
+	}
+	readTimeout := bt.retryAfterReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultRetryAfterReadTimeout
 	}
 
 	policy := backoff.Policy{Base: baseDelay, Max: maxDelay, JitterFrac: jitterFrac}
@@ -132,8 +141,15 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		if err == nil && resp != nil {
 			retryAfter, hasRetryAfter = backoff.ParseRetryAfterOK(resp.Header.Get("Retry-After"))
 			if !hasRetryAfter && resp.StatusCode == http.StatusTooManyRequests {
-				retryAfter, hasRetryAfter = read429RetryAfter(resp)
+				retryAfter, hasRetryAfter = read429RetryAfter(req.Context(), resp, readTimeout)
 			}
+		}
+
+		if ctxErr := req.Context().Err(); ctxErr != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, ctxErr
 		}
 
 		// A server Retry-After (header or 429 JSON body) replaces the exponential
@@ -278,23 +294,92 @@ type restoredBody struct {
 	io.Closer
 }
 
-func read429RetryAfter(resp *http.Response) (time.Duration, bool) {
+type onceCloser struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (oc *onceCloser) Close() error {
+	oc.once.Do(func() {
+		oc.err = oc.ReadCloser.Close()
+	})
+	return oc.err
+}
+
+func read429RetryAfter(ctx context.Context, resp *http.Response, timeout time.Duration) (time.Duration, bool) {
 	if resp == nil || resp.Body == nil {
 		return 0, false
 	}
-	origBody := resp.Body
-	prefix, readErr := io.ReadAll(io.LimitReader(origBody, maxRetryAfterBodyBytes))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	if timeout <= 0 {
+		timeout = defaultRetryAfterReadTimeout
+	}
+	if ctx.Done() == nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return 0, false
+			}
+			if rem < timeout {
+				timeout = rem
+			}
+		}
+	}
+
+	origBody := &onceCloser{ReadCloser: resp.Body}
+
+	type bodyReadResult struct {
+		prefix []byte
+		err    error
+	}
+	done := make(chan bodyReadResult, 1)
+	go func() {
+		p, err := io.ReadAll(io.LimitReader(origBody, maxRetryAfterBodyBytes))
+		done <- bodyReadResult{prefix: p, err: err}
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	var res bodyReadResult
+	var aborted bool
+	select {
+	case res = <-done:
+	case <-timer.C:
+		select {
+		case res = <-done:
+		default:
+			_ = origBody.Close()
+			res = <-done
+			aborted = true
+		}
+	case <-ctx.Done():
+		select {
+		case res = <-done:
+		default:
+			_ = origBody.Close()
+			res = <-done
+			aborted = true
+		}
+	}
+
 	resp.Body = restoredBody{
-		Reader: io.MultiReader(bytes.NewReader(prefix), origBody),
+		Reader: io.MultiReader(bytes.NewReader(res.prefix), origBody),
 		Closer: origBody,
 	}
-	if readErr != nil || len(prefix) == 0 {
+	if aborted || res.err != nil || len(res.prefix) == 0 {
 		return 0, false
 	}
 	var payload struct {
 		RetryAfter *float64 `json:"retry_after"`
 	}
-	if err := json.Unmarshal(prefix, &payload); err != nil || payload.RetryAfter == nil {
+	if err := json.Unmarshal(res.prefix, &payload); err != nil || payload.RetryAfter == nil {
 		return 0, false
 	}
 	secs := *payload.RetryAfter
