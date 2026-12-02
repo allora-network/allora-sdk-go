@@ -360,6 +360,7 @@ func TestGetNetworkInferenceMapsHTTPErrors(t *testing.T) {
 	require.Equal(t, http.StatusPaymentRequired, apiErr.StatusCode)
 	require.True(t, strings.Contains(apiErr.Error(), "insufficient balance"))
 	require.ErrorIs(t, err, ErrInsufficientBalance)
+	require.NotErrorIs(t, err, errors.ErrBadRequest)
 	require.Equal(t, errors.FaultCaller, errors.GetFault(err))
 	require.False(t, errors.IsRetryable(err))
 }
@@ -418,8 +419,13 @@ func runGatewayStatusErrorMappingCases(t *testing.T, makeClient func(t *testing.
 				require.Equal(t, tc.status, apiErr.StatusCode, name)
 				require.Equal(t, tc.code, apiErr.Code, name)
 				require.Equal(t, tc.retryable, errors.IsRetryable(err), name)
-				if tc.status == http.StatusNotFound {
+				switch tc.status {
+				case http.StatusNotFound:
 					require.ErrorIs(t, err, errors.ErrNotFound, name)
+				case http.StatusPaymentRequired:
+					require.NotErrorIs(t, err, errors.ErrBadRequest, name)
+				case http.StatusBadRequest:
+					require.ErrorIs(t, err, errors.ErrBadRequest, name)
 				}
 				for _, s := range sentinels {
 					require.Equal(t, s == tc.want, errors.Is(err, s), "%s: errors.Is(err, %v)", name, s)

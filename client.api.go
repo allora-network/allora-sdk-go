@@ -566,6 +566,9 @@ func classifyAPIError(err error) string {
 // (errors.Is(err, errors.ErrNotFound), …) agree for HTTP errors and sentinels.
 func httpStatusKind(code int) errors.Kind {
 	switch {
+	case code == http.StatusPaymentRequired:
+		// go-utils has no 402 Kind; leave unknown so 402 does not match ErrBadRequest.
+		return errors.KindUnknown
 	case code == http.StatusNotFound:
 		return errors.ErrNotFound
 	case code == http.StatusTooManyRequests:
