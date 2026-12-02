@@ -1,7 +1,8 @@
-// Package backoff holds the retry primitives shared by the Forge HTTP API
-// client (BackoffTransport) and the chain client pool (pool.ClientPoolManager):
-// exponential delay with jitter, Retry-After parsing, retryable HTTP statuses,
-// and transient transport errors.
+// Package backoff holds the retry delay primitive (Policy) shared by the Forge
+// HTTP API client (BackoffTransport) and the chain client pool
+// (pool.ClientPoolManager), alongside HTTP-only helpers (RetryableStatus,
+// ParseRetryAfter, ParseRetryAfterOK, IsTransient) used solely by the API
+// client (the pool decides retries on gRPC status codes).
 //
 // What each side does with a delay stays with that side. The API transport
 // retries one endpoint in a loop; the pool penalises an endpoint and fails over
