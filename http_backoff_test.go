@@ -234,3 +234,164 @@ func TestBackoffWithInvalidJitterFracPreservesNominalDelay(t *testing.T) {
 		require.GreaterOrEqual(t, elapsed, 15*time.Millisecond, "jf=%v must not collapse retry delay to zero", jf)
 	}
 }
+
+func TestBackoffHonorsLiteralRetryAfterZero(t *testing.T) {
+	var hits atomic.Int32
+	bt := &BackoffTransport{
+		roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			hdr := make(http.Header)
+			hdr.Set("Retry-After", "0")
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     hdr,
+				Body:       io.NopCloser(strings.NewReader(`{"retry_after":60}`)),
+				Request:    r,
+			}, nil
+		}),
+		baseDelay:   10 * time.Second,
+		maxDelay:    30 * time.Second,
+		jitterFrac:  0.2,
+		maxAttempts: 3,
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "http://example.invalid/429", nil)
+	require.NoError(t, err)
+
+	start := time.Now()
+	resp, err := (&http.Client{Transport: bt}).Do(req)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+	require.Equal(t, int32(3), hits.Load(), "must bound immediate retries by maxAttempts")
+	require.Less(t, elapsed, 500*time.Millisecond, "literal Retry-After: 0 must skip exponential backoff and body retry_after")
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, `{"retry_after":60}`, string(body))
+}
+
+func TestBackoff429BodyRetryAfterFallback(t *testing.T) {
+	t.Run("float seconds", func(t *testing.T) {
+		var hits atomic.Int32
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if hits.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"error":"slow down","retry_after":0.05}`)),
+						Request:    r,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("ok")),
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:   5 * time.Second,
+			maxDelay:    30 * time.Second,
+			jitterFrac:  0,
+			maxAttempts: 2,
+		}
+		req, err := http.NewRequest(http.MethodGet, "http://example.invalid/429", nil)
+		require.NoError(t, err)
+		start := time.Now()
+		resp, err := (&http.Client{Transport: bt}).Do(req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, int32(2), hits.Load())
+		require.GreaterOrEqual(t, elapsed, 40*time.Millisecond)
+		require.Less(t, elapsed, 500*time.Millisecond)
+	})
+
+	t.Run("int zero and unparseable header", func(t *testing.T) {
+		var hits atomic.Int32
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if hits.Add(1) == 1 {
+					hdr := make(http.Header)
+					hdr.Set("Retry-After", "soon")
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     hdr,
+						Body:       io.NopCloser(strings.NewReader(`{"retry_after":0}`)),
+						Request:    r,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("ok")),
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:   5 * time.Second,
+			maxDelay:    30 * time.Second,
+			jitterFrac:  0,
+			maxAttempts: 2,
+		}
+		req, err := http.NewRequest(http.MethodGet, "http://example.invalid/429", nil)
+		require.NoError(t, err)
+		start := time.Now()
+		resp, err := (&http.Client{Transport: bt}).Do(req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, int32(2), hits.Load())
+		require.Less(t, elapsed, 500*time.Millisecond)
+	})
+
+	t.Run("invalid or oversized bodies fall back to exponential backoff", func(t *testing.T) {
+		oversized := `{"padding":"` + strings.Repeat("a", maxRetryAfterBodyBytes) + `","retry_after":0}`
+		for _, body := range []string{`{"retry_after":-1}`, `{"retry_after":"5"}`, `{}`, oversized} {
+			var hits atomic.Int32
+			bt := &BackoffTransport{
+				roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if hits.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusTooManyRequests,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(body)),
+							Request:    r,
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("ok")),
+						Request:    r,
+					}, nil
+				}),
+				baseDelay:   20 * time.Millisecond,
+				maxDelay:    50 * time.Millisecond,
+				jitterFrac:  0,
+				maxAttempts: 2,
+			}
+			req, err := http.NewRequest(http.MethodGet, "http://example.invalid/429", nil)
+			require.NoError(t, err)
+			start := time.Now()
+			resp, err := (&http.Client{Transport: bt}).Do(req)
+			elapsed := time.Since(start)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.GreaterOrEqual(t, elapsed, 15*time.Millisecond)
+		}
+	})
+
+	t.Run("overflow retry_after clamps to MaxInt64", func(t *testing.T) {
+		d, ok := read429RetryAfter(&http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader(`{"retry_after":1e20}`)),
+		})
+		require.True(t, ok)
+		require.Equal(t, time.Duration(math.MaxInt64), d)
+	})
+}

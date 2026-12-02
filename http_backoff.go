@@ -1,6 +1,9 @@
 package allora
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -94,13 +97,10 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 
 		shouldRetry := false
-		var retryAfter time.Duration
-
 		if err != nil {
 			shouldRetry = errors.IsRetryable(err)
 		} else if resp != nil && isRetryableStatus(resp.StatusCode) {
 			shouldRetry = true
-			retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 		}
 
 		// Only retry idempotent methods with a replayable body.
@@ -127,17 +127,26 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			return nil, err
 		}
 
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
+		var retryAfter time.Duration
+		var hasRetryAfter bool
+		if err == nil && resp != nil {
+			retryAfter, hasRetryAfter = backoff.ParseRetryAfterOK(resp.Header.Get("Retry-After"))
+			if !hasRetryAfter && resp.StatusCode == http.StatusTooManyRequests {
+				retryAfter, hasRetryAfter = read429RetryAfter(resp)
+			}
 		}
 
-		// A server Retry-After replaces the exponential delay. Both get
-		// jitter; only the exponential delay is limited to maxDelay.
+		// A server Retry-After (header or 429 JSON body) replaces the exponential
+		// delay. Both get jitter; only the exponential delay is limited to maxDelay.
 		var sleep time.Duration
-		if retryAfter > 0 {
+		if hasRetryAfter {
 			sleep = policy.Jitter(retryAfter)
 		} else {
 			sleep = policy.CappedDelay(attempt)
+		}
+
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
 		}
 
 		log := zerolog.Nop()
@@ -151,14 +160,18 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			Dur("backoff", sleep).
 			Msg("retrying HTTP request")
 
-		timer := time.NewTimer(sleep)
-		select {
-		case <-timer.C:
-		case <-req.Context().Done():
-			if !timer.Stop() {
-				<-timer.C
+		if sleep > 0 {
+			timer := time.NewTimer(sleep)
+			select {
+			case <-timer.C:
+			case <-req.Context().Done():
+				if !timer.Stop() {
+					<-timer.C
+				}
+				return nil, req.Context().Err()
 			}
-			return nil, req.Context().Err()
+		} else if ctxErr := req.Context().Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
 	}
 
@@ -247,6 +260,39 @@ func isCallerTransportError(err error) bool {
 	return ok && ue.Op == "parse"
 }
 
-func parseRetryAfter(ra string) time.Duration {
-	return backoff.ParseRetryAfter(ra)
+const maxRetryAfterBodyBytes = 4096
+
+type restoredBody struct {
+	io.Reader
+	io.Closer
+}
+
+func read429RetryAfter(resp *http.Response) (time.Duration, bool) {
+	if resp == nil || resp.Body == nil {
+		return 0, false
+	}
+	origBody := resp.Body
+	prefix, readErr := io.ReadAll(io.LimitReader(origBody, maxRetryAfterBodyBytes))
+	resp.Body = restoredBody{
+		Reader: io.MultiReader(bytes.NewReader(prefix), origBody),
+		Closer: origBody,
+	}
+	if readErr != nil || len(prefix) == 0 {
+		return 0, false
+	}
+	var payload struct {
+		RetryAfter *float64 `json:"retry_after"`
+	}
+	if err := json.Unmarshal(prefix, &payload); err != nil || payload.RetryAfter == nil {
+		return 0, false
+	}
+	secs := *payload.RetryAfter
+	if math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 {
+		return 0, false
+	}
+	ns := secs * float64(time.Second)
+	if ns >= float64(1<<63) {
+		return time.Duration(math.MaxInt64), true
+	}
+	return time.Duration(ns), true
 }
