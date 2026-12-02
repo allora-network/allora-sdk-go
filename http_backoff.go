@@ -28,6 +28,8 @@ type BackoffTransport struct {
 	maxAttempts           int
 	retryAfterReadTimeout time.Duration
 	logger                *zerolog.Logger
+	nowFn                 func() time.Time
+	sleepFn               func(context.Context, time.Duration) error
 }
 
 // The delay defaults are backoff.HTTPRetryPolicy (a test pins that they
@@ -78,6 +80,14 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	readTimeout := bt.retryAfterReadTimeout
 	if readTimeout <= 0 {
 		readTimeout = defaultRetryAfterReadTimeout
+	}
+	nowFn := bt.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sleepFn := bt.sleepFn
+	if sleepFn == nil {
+		sleepFn = sleepWithContext
 	}
 
 	policy := backoff.Policy{Base: baseDelay, Max: maxDelay, JitterFrac: jitterFrac}
@@ -164,7 +174,7 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		// Don't sleep past the request context's deadline; return the last
 		// response or error immediately rather than waiting until timeout.
 		if sleep > 0 {
-			if deadline, ok := req.Context().Deadline(); ok && !time.Now().Add(sleep).Before(deadline) {
+			if deadline, ok := req.Context().Deadline(); ok && !nowFn().Add(sleep).Before(deadline) {
 				if resp != nil {
 					return resp, nil
 				}
@@ -188,14 +198,8 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			Msg("retrying HTTP request")
 
 		if sleep > 0 {
-			timer := time.NewTimer(sleep)
-			select {
-			case <-timer.C:
-			case <-req.Context().Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
-				return nil, req.Context().Err()
+			if sleepErr := sleepFn(req.Context(), sleep); sleepErr != nil {
+				return nil, sleepErr
 			}
 		} else if ctxErr := req.Context().Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -203,6 +207,22 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 
 	return nil, errors.New("backoff: exhausted attempts")
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		if !timer.Stop() {
+			<-timer.C
+		}
+		return ctx.Err()
+	}
 }
 
 func isIdempotent(method string) bool {
