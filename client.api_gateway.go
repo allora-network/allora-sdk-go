@@ -61,8 +61,6 @@ type gatewayTopicsResponse struct {
 }
 
 // Topic is a Forge gateway catalog entry (native wire shape).
-// LatestNetworkInference is attached client-side by GetTopic (best-effort) and
-// is not part of the gateway topics list payload.
 type Topic struct {
 	ID                     int64      `json:"id"`
 	Creator                string     `json:"creator"`
@@ -73,8 +71,6 @@ type Topic struct {
 	GroundTruthLag         int64      `json:"ground_truth_lag"`
 	WorkerSubmissionWindow int64      `json:"worker_submission_window"`
 	CreatedAt              *time.Time `json:"created_at,omitempty"`
-
-	LatestNetworkInference *NetworkInference `json:"latest_network_inference,omitempty"`
 }
 
 func (c *apiClient) GetTopics() iter.Seq2[*Topic, error] {
@@ -93,27 +89,19 @@ func (c *apiClient) GetTopics() iter.Seq2[*Topic, error] {
 	}
 }
 
-// GetTopic returns one topic from the gateway catalog and best-effort attaches
-// the latest network inference. The gateway has no single-topic route yet, so
-// this scans the catalog list. Missing ids return ErrTopicNotFound. Inference
-// failures leave LatestNetworkInference nil so catalog metadata stays
-// independently usable (inference is a separately billed route).
+// GetTopic returns one topic from the gateway catalog in a single catalog
+// request. The gateway has no single-topic route yet, so this scans the catalog
+// list. Missing ids return ErrTopicNotFound.
 func (c *apiClient) GetTopic(topicID uint64) (*Topic, error) {
 	topics, err := c.fetchTopics(context.Background())
 	if err != nil {
 		return nil, err
 	}
 	for i := range topics {
-		if uint64(topics[i].ID) != topicID {
+		if topics[i].ID < 0 || uint64(topics[i].ID) != topicID {
 			continue
 		}
 		topic := topics[i]
-		inf, err := c.GetNetworkInference(context.Background(), topicID)
-		if err != nil {
-			c.logger.Warn().Err(err).Uint64("topic_id", topicID).Msg("latest inference unavailable")
-		} else {
-			topic.LatestNetworkInference = inf
-		}
 		return &topic, nil
 	}
 	return nil, errors.Wrap(ErrTopicNotFound, "get topic", "topic_id", topicID)

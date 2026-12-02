@@ -176,7 +176,7 @@ topic, err := client.GetTopic(72)
 if err != nil {
     log.Fatal(err)
 }
-_ = topic.LatestNetworkInference // *NetworkInference, best-effort
+_ = topic.Metadata
 
 ni, err := client.GetNetworkInference(ctx, 72)
 if err != nil {

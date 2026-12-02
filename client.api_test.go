@@ -137,6 +137,24 @@ func TestDoJSONKeepsTransportNonRetryableVeto(t *testing.T) {
 	require.False(t, errors.IsRetryable(vetoed), "second classify must not overwrite NonRetryable veto")
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func testClientWithHandler(t *testing.T, h http.HandlerFunc, opts ...APIClientOption) *apiClient {
+	t.Helper()
+	allOpts := append([]APIClientOption{
+		WithHTTPClient(&http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				h(rec, r)
+				return rec.Result(), nil
+			}),
+		}),
+	}, opts...)
+	return testClient(t, "http://gateway.example", "http://data.example/api", allOpts...)
+}
+
 func mustRequest(t *testing.T, method, rawURL string) *http.Request {
 	t.Helper()
 	req, err := http.NewRequest(method, rawURL, nil)
@@ -181,11 +199,11 @@ func TestGetTopicsNativeShape(t *testing.T) {
 	require.Equal(t, "BTC 5min", got[0].Metadata)
 	require.Equal(t, int64(720), got[0].EpochLength)
 	require.Equal(t, "allo1creator", got[0].Creator)
-	require.Nil(t, got[0].LatestNetworkInference)
 }
 
-func TestGetTopicAttachesNetworkInference(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func getTopicSingleCallHandler(paths *[]string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		*paths = append(*paths, r.URL.Path)
 		switch r.URL.Path {
 		case "/testnet/topics":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -209,53 +227,42 @@ func TestGetTopicAttachesNetworkInference(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
+	}
+}
 
-	client := testClient(t, srv.URL, "http://data.example/api")
-
+func assertGetTopicSingleCatalogCall(t *testing.T, client *apiClient, paths *[]string) {
+	t.Helper()
 	topic, err := client.GetTopic(72)
 	require.NoError(t, err)
 	require.Equal(t, int64(72), topic.ID)
-	require.NotNil(t, topic.LatestNetworkInference)
-	require.Equal(t, "0.00006678", topic.LatestNetworkInference.NetworkInferenceNormalized)
-	require.Equal(t, int64(1784025644244), topic.LatestNetworkInference.TimestampMs)
-	require.Equal(t, []LabeledValue{{LabelName: "y", Value: "0.00006678"}}, topic.LatestNetworkInference.CombinedValue)
-	require.Equal(t, []LabeledValue{{LabelName: "y", Value: "0.00006"}}, topic.LatestNetworkInference.NaiveValue)
+	require.Equal(t, "BTC 5min", topic.Metadata)
+	require.Equal(t, int64(720), topic.EpochLength)
+	require.Equal(t, "mse", topic.LossMethod)
+	require.Equal(t, []string{"/testnet/topics"}, *paths, "GetTopic must make a single catalog call without fetching inference")
 
 	inf, err := client.GetNetworkInference(context.Background(), 72)
 	require.NoError(t, err)
 	require.Equal(t, "0.00006678", inf.NetworkInferenceNormalized)
+	require.Equal(t, []LabeledValue{{LabelName: "y", Value: "0.00006678"}}, inf.CombinedValue)
+	require.Equal(t, []LabeledValue{{LabelName: "y", Value: "0.00006"}}, inf.NaiveValue)
 
 	_, err = client.GetTopic(999)
 	require.ErrorIs(t, err, ErrTopicNotFound)
 }
 
-func TestGetTopicBestEffortOnInferenceError(t *testing.T) {
-	var inferenceHit bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/testnet/topics":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"topics": []map[string]any{{"id": 72, "metadata": "BTC"}},
-			})
-		case "/testnet/inference/72":
-			inferenceHit = true
-			w.WriteHeader(http.StatusPaymentRequired)
-			_, _ = w.Write([]byte(`{"error":"insufficient balance"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
+func TestGetTopicReturnsCatalogEntryInSingleCall(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(getTopicSingleCallHandler(&paths))
 	defer srv.Close()
 
 	client := testClient(t, srv.URL, "http://data.example/api")
-	topic, err := client.GetTopic(72)
-	require.NoError(t, err)
-	require.True(t, inferenceHit, "GetTopic must attempt inference before tolerating failure")
-	require.Equal(t, int64(72), topic.ID)
-	require.Equal(t, "BTC", topic.Metadata)
-	require.Nil(t, topic.LatestNetworkInference)
+	assertGetTopicSingleCatalogCall(t, client, &paths)
+}
+
+func TestGetTopicSingleCallComposition(t *testing.T) {
+	var paths []string
+	client := testClientWithHandler(t, getTopicSingleCallHandler(&paths))
+	assertGetTopicSingleCatalogCall(t, client, &paths)
 }
 
 func TestDataAPIRefusesCrossHostRedirect(t *testing.T) {
