@@ -239,26 +239,46 @@ func TestRetryableStatusTable(t *testing.T) {
 }
 
 func TestParseRetryAfter(t *testing.T) {
+	pastDate := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
+	maxSecs := math.MaxInt64 / int64(time.Second)
 	cases := []struct {
-		in   string
-		want time.Duration
+		in     string
+		want   time.Duration
+		wantOK bool
 	}{
-		{"", 0},
-		{"   ", 0},
-		{"0", 0},
-		{"7", 7 * time.Second},
-		{" 12 ", 12 * time.Second},
-		{"-3", 0},
-		{"1.5", 0},
-		{"soon", 0},
-		{time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat), 0},
+		{"", 0, false},
+		{"   ", 0, false},
+		{"0", 0, true},
+		{" 0 ", 0, true},
+		{"7", 7 * time.Second, true},
+		{" 12 ", 12 * time.Second, true},
+		{"-0", 0, false},
+		{"-3", 0, false},
+		{"-5", 0, false},
+		{"-9999999999999999999", 0, false},
+		{"1.5", 0, false},
+		{"soon", 0, false},
+		{pastDate, 0, true},
+		{fmt.Sprintf("%d", maxSecs), time.Duration(maxSecs) * time.Second, true},
+		{fmt.Sprintf("%d", maxSecs+1), time.Duration(math.MaxInt64), true},
+		{"9999999999999999999", time.Duration(math.MaxInt64), true},
+		{"Fri, 31 Dec 9999 23:59:59 GMT", time.Duration(math.MaxInt64), true},
 	}
 	for _, tc := range cases {
-		require.Equal(t, tc.want, ParseRetryAfter(tc.in), "in=%q", tc.in)
+		got, ok := ParseRetryAfterOK(tc.in)
+		require.Equal(t, tc.wantOK, ok, "ParseRetryAfterOK ok in=%q", tc.in)
+		require.Equal(t, tc.want, got, "ParseRetryAfterOK dur in=%q", tc.in)
+		require.Equal(t, tc.want, ParseRetryAfter(tc.in), "ParseRetryAfter in=%q", tc.in)
 	}
-	future := ParseRetryAfter(time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat))
+	future, ok := ParseRetryAfterOK(time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat))
+	require.True(t, ok)
 	require.Greater(t, future, 80*time.Second)
 	require.LessOrEqual(t, future, 90*time.Second)
+
+	// Composition check: far-future Retry-After passed to Policy.Jitter must not overflow negative.
+	farFuture, ok := ParseRetryAfterOK("Fri, 31 Dec 9999 23:59:59 GMT")
+	require.True(t, ok)
+	require.GreaterOrEqual(t, Policy{JitterFrac: 0.5}.Jitter(farFuture), time.Duration(math.MaxInt64/2))
 }
 
 type timeoutErr struct{ timeout bool }

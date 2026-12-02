@@ -182,25 +182,45 @@ func RetryableStatus(code int) bool {
 	return code >= 500 && code <= 599
 }
 
-// ParseRetryAfter parses a Retry-After header value: either whole seconds or
-// an HTTP date. It returns zero for an empty, negative, past or unparseable
-// value.
-func ParseRetryAfter(v string) time.Duration {
+// ParseRetryAfterOK parses a Retry-After header value: either non-negative
+// whole seconds or an HTTP date.
+//
+// It returns (0, true) for literal "0" or a past HTTP date, (d, true) for a
+// valid positive delay (saturated to math.MaxInt64 on overflow), and (0, false)
+// for an empty, negative, or unparseable value.
+func ParseRetryAfterOK(v string) (time.Duration, bool) {
 	v = strings.TrimSpace(v)
-	if v == "" {
-		return 0
+	if v == "" || strings.HasPrefix(v, "-") {
+		return 0, false
 	}
-	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-		return time.Duration(secs) * time.Second
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		const maxSecs = math.MaxInt64 / int64(time.Second)
+		if secs > maxSecs {
+			return time.Duration(math.MaxInt64), true
+		}
+		return time.Duration(secs) * time.Second, true
+	} else if errors.Is(err, strconv.ErrRange) && secs == math.MaxInt64 {
+		return time.Duration(math.MaxInt64), true
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		d := time.Until(t)
 		if d < 0 {
-			return 0
+			return 0, true
 		}
-		return d
+		return d, true
 	}
-	return 0
+	return 0, false
+}
+
+// ParseRetryAfter parses a Retry-After header value: either whole seconds or
+// an HTTP date. It returns zero for an empty, negative, past or unparseable
+// value.
+func ParseRetryAfter(v string) time.Duration {
+	d, _ := ParseRetryAfterOK(v)
+	return d
 }
 
 // IsTransient reports whether a transport error is likely to clear on its
