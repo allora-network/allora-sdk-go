@@ -283,7 +283,7 @@ Either aggregate top-level OHLC **or** nested `values`:
 
 | Capability | Go | Suggested other SDKs |
 |------------|-----|----------------------|
-| List topics | `GetTopics()` → stream of `Topic` | `get_topics` / `getAllTopics` → `Topic[]` |
+| List topics | `GetTopics()` → stream of `Topic` | `get_all_topics` / `getAllTopics` → `Topic[]` |
 | One topic (catalog entry) | `GetTopic(id)` → `Topic` | `get_topic` / `getTopic` |
 | Latest inference (unsigned) | `GetNetworkInference(ctx, id)` → `NetworkInference` | `get_network_inference` |
 | Inference history page | `GetHistoricalInferences(ctx, id, HistoricalInferencesQuery{Limit, Cursor})` → `HistoricalInferences` | `get_historical_inferences(topic_id, limit=, cursor=)` / `getHistoricalInferences(topicId, {limit, cursor})` |
