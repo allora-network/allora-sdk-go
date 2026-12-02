@@ -1,6 +1,7 @@
 package allora
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"math"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/brynbellomy/go-utils/errors"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -524,6 +526,20 @@ func TestRateLimitRetryAfterComposition(t *testing.T) {
 			require.Equal(t, time.Duration(0), rateLimitRetryAfter("", &val))
 		}
 	})
+}
+
+func TestRateLimitDebugLogIncludesRetryAfter(t *testing.T) {
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Level(zerolog.DebugLevel)
+	client := testClientWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limit exceeded"}`))
+	}, WithLogger(logger))
+
+	_, err := client.GetNetworkInference(context.Background(), 42)
+	require.Error(t, err)
+	require.Contains(t, buf.String(), "retry_after=5s")
 }
 
 func TestTopicsRoute404IsPlainAPIError(t *testing.T) {

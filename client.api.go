@@ -507,7 +507,7 @@ func (c *apiClient) doJSONWithAuth(
 		}
 		// Debug: callers / higher methods may log the returned error at Error.
 		c.logger.Debug().
-			Err(apiErr).
+			Err(httpErr).
 			Int("status", resp.StatusCode).
 			Str("endpoint", endpoint).
 			Str("method", methodName).
