@@ -145,6 +145,17 @@ func (bt *BackoffTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			sleep = policy.CappedDelay(attempt)
 		}
 
+		// Don't sleep past the request context's deadline; return the last
+		// response or error immediately rather than waiting until timeout.
+		if sleep > 0 {
+			if deadline, ok := req.Context().Deadline(); ok && !time.Now().Add(sleep).Before(deadline) {
+				if resp != nil {
+					return resp, nil
+				}
+				return nil, err
+			}
+		}
+
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}

@@ -395,3 +395,171 @@ func TestBackoff429BodyRetryAfterFallback(t *testing.T) {
 		require.Equal(t, time.Duration(math.MaxInt64), d)
 	})
 }
+
+func TestBackoffSkipsSleepPastContextDeadline(t *testing.T) {
+	t.Run("503 skips exponential sleep and preserves unread body", func(t *testing.T) {
+		var hits atomic.Int32
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("service unavailable")),
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:   500 * time.Millisecond,
+			maxDelay:    time.Second,
+			jitterFrac:  0,
+			maxAttempts: 3,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/503", nil)
+		require.NoError(t, err)
+
+		start := time.Now()
+		resp, err := (&http.Client{Transport: bt}).Do(req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+		require.Equal(t, int32(1), hits.Load())
+		require.Less(t, elapsed, 40*time.Millisecond)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "service unavailable", string(body))
+	})
+
+	t.Run("429 skips body retry_after sleep and preserves restored body", func(t *testing.T) {
+		var hits atomic.Int32
+		const wantBody = `{"retry_after":5,"msg":"rate limited"}`
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(wantBody)),
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:   10 * time.Millisecond,
+			maxDelay:    50 * time.Millisecond,
+			jitterFrac:  0,
+			maxAttempts: 3,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/429", nil)
+		require.NoError(t, err)
+
+		start := time.Now()
+		resp, err := (&http.Client{Transport: bt}).Do(req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+		require.Equal(t, int32(1), hits.Load())
+		require.Less(t, elapsed, 40*time.Millisecond)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, wantBody, string(body))
+	})
+
+	t.Run("transient error skips sleep past deadline", func(t *testing.T) {
+		var hits atomic.Int32
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				return nil, io.EOF
+			}),
+			baseDelay:   500 * time.Millisecond,
+			maxDelay:    time.Second,
+			jitterFrac:  0,
+			maxAttempts: 3,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/eof", nil)
+		require.NoError(t, err)
+
+		start := time.Now()
+		_, err = (&http.Client{Transport: bt}).Do(req)
+		elapsed := time.Since(start)
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, int32(1), hits.Load())
+		require.Less(t, elapsed, 40*time.Millisecond)
+	})
+
+	t.Run("far-future Retry-After date does not overflow into immediate retry", func(t *testing.T) {
+		var hits atomic.Int32
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				hdr := make(http.Header)
+				hdr.Set("Retry-After", "Fri, 31 Dec 9999 23:59:59 GMT")
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     hdr,
+					Body:       io.NopCloser(strings.NewReader("far future")),
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:   time.Millisecond,
+			maxDelay:    5 * time.Millisecond,
+			jitterFrac:  0.5,
+			maxAttempts: 3,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/future", nil)
+		require.NoError(t, err)
+
+		start := time.Now()
+		resp, err := (&http.Client{Transport: bt}).Do(req)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+		require.Equal(t, int32(1), hits.Load())
+		require.Less(t, elapsed, 50*time.Millisecond)
+	})
+
+	t.Run("sleep strictly before deadline still retries", func(t *testing.T) {
+		var hits atomic.Int32
+		bt := &BackoffTransport{
+			roundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if hits.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("busy")),
+						Request:    r,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("ok")),
+					Request:    r,
+				}, nil
+			}),
+			baseDelay:   15 * time.Millisecond,
+			maxDelay:    50 * time.Millisecond,
+			jitterFrac:  0,
+			maxAttempts: 2,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/ok", nil)
+		require.NoError(t, err)
+
+		resp, err := (&http.Client{Transport: bt}).Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, int32(2), hits.Load())
+	})
+}
