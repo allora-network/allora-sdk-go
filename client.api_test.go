@@ -410,6 +410,14 @@ func runGatewayStatusErrorMappingCases(t *testing.T, makeClient func(t *testing.
 					return err
 				},
 			}
+			if tc.status != http.StatusNotFound {
+				calls["GetTopics"] = func() error {
+					for _, err := range client.GetTopics() {
+						return err
+					}
+					return nil
+				}
+			}
 			for name, call := range calls {
 				err := call()
 				require.Error(t, err, name)
@@ -592,21 +600,68 @@ func TestTopicsRoute404IsPlainAPIErrorComposition(t *testing.T) {
 	})
 }
 
-func TestDataAPIErrorsCarryNoGatewaySentinels(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"detail":"Not found."}`))
-	}))
-	defer srv.Close()
+func runDataAPIErrorsCarryNoGatewaySentinelsCases(t *testing.T, makeClient func(t *testing.T, h http.HandlerFunc) *apiClient) {
+	t.Helper()
+	sentinels := []error{ErrInsufficientBalance, ErrTopicNotFound, ErrRateLimited}
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		wantKind errors.Kind
+	}{
+		{"404", http.StatusNotFound, `{"detail":"Not found."}`, errors.ErrNotFound},
+		{"402", http.StatusPaymentRequired, `{"error":"payment required"}`, errors.ErrBadRequest},
+		{"429", http.StatusTooManyRequests, `{"error":"rate limit exceeded","retry_after":3}`, errors.ErrTooManyRequests},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := makeClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.status == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "7")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			calls := map[string]func() error{
+				"ListDatasets": func() error {
+					_, err := client.ListDatasets(context.Background())
+					return err
+				},
+				"GetCandles": func() error {
+					_, err := client.GetCandles(context.Background(), CandleQuery{DatasetID: 1})
+					return err
+				},
+			}
+			for name, call := range calls {
+				err := call()
+				require.Error(t, err, name)
 
-	client := testClient(t, "http://gateway.example", srv.URL+"/api")
-	_, err := client.ListDatasets(context.Background())
-	require.Error(t, err)
-	var apiErr *APIError
-	require.ErrorAs(t, err, &apiErr)
-	require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
-	require.NotErrorIs(t, err, ErrTopicNotFound)
-	require.ErrorIs(t, err, errors.ErrNotFound)
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr, name)
+				require.Equal(t, tc.status, apiErr.StatusCode, name)
+				require.ErrorIs(t, err, tc.wantKind, name)
+				for _, s := range sentinels {
+					require.NotErrorIs(t, err, s, "%s: unexpected sentinel %v", name, s)
+				}
+				var rlErr *RateLimitError
+				require.False(t, errors.As(err, &rlErr), name)
+			}
+		})
+	}
+}
+
+func TestDataAPIErrorsCarryNoGatewaySentinels(t *testing.T) {
+	runDataAPIErrorsCarryNoGatewaySentinelsCases(t, func(t *testing.T, h http.HandlerFunc) *apiClient {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		return testClient(t, "http://gateway.example", srv.URL+"/api")
+	})
+}
+
+func TestDataAPIErrorsCarryNoGatewaySentinelsComposition(t *testing.T) {
+	runDataAPIErrorsCarryNoGatewaySentinelsCases(t, func(t *testing.T, h http.HandlerFunc) *apiClient {
+		return testClientWithHandler(t, h)
+	})
 }
 
 func TestGetHistoricalInferences(t *testing.T) {

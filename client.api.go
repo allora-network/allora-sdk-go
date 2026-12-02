@@ -286,11 +286,11 @@ var (
 // invalid_topic_id) stay a plain *APIError.
 const gatewayCodeTopicNotFound = "topic_not_found"
 
-// errorScope says which status sentinels a route's errors may carry.
+// errorScope says how a route's HTTP errors map to sentinels and status kinds.
 type errorScope int
 
 const (
-	// errorScopePlain: no sentinels (Atlas).
+	// errorScopePlain: Atlas routes (no gateway sentinels; default HTTP status kinds).
 	errorScopePlain errorScope = iota
 	// errorScopeGateway: gateway route not tied to one topic (e.g. /topics).
 	errorScopeGateway
@@ -523,7 +523,7 @@ func (c *apiClient) doJSONWithAuth(
 		if resp.StatusCode < 500 {
 			fault = errors.FaultCaller
 		}
-		kind := httpStatusKind(resp.StatusCode)
+		kind := httpStatusKind(scope, resp.StatusCode)
 		return errors.Wrap(
 			httpErr,
 			"forge api request failed",
@@ -564,10 +564,11 @@ func classifyAPIError(err error) string {
 
 // httpStatusKind maps an HTTP status to a go-utils Kind so category predicates
 // (errors.Is(err, errors.ErrNotFound), …) agree for HTTP errors and sentinels.
-func httpStatusKind(code int) errors.Kind {
+func httpStatusKind(scope errorScope, code int) errors.Kind {
 	switch {
-	case code == http.StatusPaymentRequired:
-		// go-utils has no 402 Kind; leave unknown so 402 does not match ErrBadRequest.
+	case scope != errorScopePlain && code == http.StatusPaymentRequired:
+		// go-utils has no 402 Kind; leave unknown on gateway routes so 402 does
+		// not match ErrBadRequest, while preserving Atlas 402 -> ErrBadRequest.
 		return errors.KindUnknown
 	case code == http.StatusNotFound:
 		return errors.ErrNotFound
