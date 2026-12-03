@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -235,8 +236,13 @@ func TestExpDelayGrowsWithAttempt(t *testing.T) {
 			"attempt %d must back off for longer than attempt %d", attempt, attempt-1)
 		prev = next
 	}
-	require.LessOrEqual(t, prev, mgr.maxDelay,
-		"the backoff must stay within the configured maximum")
+	for i := 0; i < 100; i++ {
+		saturated := mgr.ExpDelay(20)
+		require.GreaterOrEqual(t, saturated, time.Duration(float64(mgr.failover.Max)*(1-jitterBand)),
+			"saturated backoff must stay within Max minus jitter")
+		require.LessOrEqual(t, saturated, time.Duration(float64(mgr.failover.Max)*(1+jitterBand)),
+			"saturated backoff must stay within Max plus jitter")
+	}
 }
 
 // TestApplyBackoffPenaltyIsIdempotentWithinWindow pins that a second penalty

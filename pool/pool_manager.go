@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand"
 	"net"
 	"runtime"
 	"sort"
@@ -18,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/allora-network/allora-sdk-go/config"
+	"github.com/allora-network/allora-sdk-go/internal/backoff"
 	"github.com/allora-network/allora-sdk-go/metrics"
 )
 
@@ -33,11 +33,10 @@ type ClientPoolManager[T PoolParticipant] struct {
 	startReactivatedSuccRate float64
 	logger                   zerolog.Logger
 
-	backMu     sync.Mutex
-	backoff    map[string]*backoffState
-	baseDelay  time.Duration
-	maxDelay   time.Duration
-	jitterFrac float64
+	backMu  sync.Mutex
+	backoff map[string]*backoffState
+	// failover is the delay policy for per-endpoint penalties.
+	failover backoff.Policy
 }
 
 type PoolParticipant interface {
@@ -62,11 +61,6 @@ const (
 	defaultClientCoolingThreshold         = 0.5
 	defaultClientMinActiveStreak          = 3
 	defaultClientStartReactivatedSuccRate = 0.8
-
-	// Backoff constants
-	defaultBaseDelay  = 100 * time.Millisecond
-	defaultMaxDelay   = 30 * time.Second
-	defaultJitterFrac = 0.1
 )
 
 type backoffState struct {
@@ -113,10 +107,8 @@ func NewClientPoolManager[T PoolParticipant](clients []T, logger zerolog.Logger,
 		logger:                   logger.With().Str("component", "client_pool_manager").Logger(),
 
 		// Initialize backoff management
-		backoff:    make(map[string]*backoffState),
-		baseDelay:  defaultBaseDelay,
-		maxDelay:   defaultMaxDelay,
-		jitterFrac: defaultJitterFrac,
+		backoff:  make(map[string]*backoffState),
+		failover: backoff.FailoverPolicy,
 	}
 
 	cpm.sortActive()
@@ -426,14 +418,12 @@ func (cpm *ClientPoolManager[T]) computeAndSetBackoff(clientURL string, base tim
 		fails = bs.failures // keep exponential counter
 	}
 
-	if fails > 30 { // 2^30 seconds is already over 34 years
-		fails = 30
-	}
-
-	delay := min(base*time.Duration(1<<fails), cpm.maxDelay)
-
-	jitter := float64(delay) * cpm.jitterFrac * (2*rand.Float64() - 1)
-	delay = time.Duration(float64(delay) + jitter)
+	// Callers pass base = ExpDelay(attempt) (~100ms * 2^attempt), and
+	// penalty.Delay scales it by 2^min(fails, 30) (~100ms * 2^(attempt+fails)),
+	// capped at cpm.failover.Max (30s) before jitter. backoff.Policy saturates
+	// at Max instead of overflowing.
+	penalty := backoff.Policy{Base: base, Max: cpm.failover.Max, JitterFrac: cpm.failover.JitterFrac}
+	delay := penalty.Delay(min(fails, 30))
 
 	cpm.backoff[clientURL] = &backoffState{
 		failures: fails + 1,
@@ -517,14 +507,10 @@ func (cpm *ClientPoolManager[T]) GetMaxRetries(client T) int {
 	return 2 // Default fallback
 }
 
-// ExpDelay calculates exponential delay for retry attempt i
+// ExpDelay calculates exponential delay for retry attempt i: 100ms * 2^i,
+// limited to 30s, with ±10% jitter applied after the limit.
 func (cpm *ClientPoolManager[T]) ExpDelay(attempt int) time.Duration {
-	d := float64(cpm.baseDelay) * math.Pow(2, float64(attempt))
-	if d > float64(cpm.maxDelay) {
-		d = float64(cpm.maxDelay)
-	}
-	jitter := d * cpm.jitterFrac * (2*rand.Float64() - 1)
-	return time.Duration(d + jitter)
+	return cpm.failover.Delay(attempt)
 }
 
 // GetClientWithBackoff returns a client while respecting backoff states
