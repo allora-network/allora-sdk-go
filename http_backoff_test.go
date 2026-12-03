@@ -198,12 +198,6 @@ func TestBackoffDefaultsAreHTTPRetryPolicy(t *testing.T) {
 	require.Equal(t, defaultMaxAttempts, bt.maxAttempts)
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
-}
-
 func TestBackoffWithInvalidJitterFracPreservesNominalDelay(t *testing.T) {
 	for _, jf := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.5} {
 		var hits atomic.Int32
