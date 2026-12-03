@@ -4,6 +4,9 @@ go 1.26.0
 
 toolchain go1.26.10
 
+// Embeds a revoked shared API key used when NewAPIClient gets an empty key. Use v1.4.0 or later with your own key from https://developer.allora.network.
+retract [v1.0.2, v1.3.0]
+
 replace github.com/cosmos/cosmos-sdk => github.com/cosmos/cosmos-sdk v0.50.15
 
 replace github.com/cometbft/cometbft => github.com/cometbft/cometbft v0.38.26
