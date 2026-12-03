@@ -143,7 +143,8 @@ the key is empty. Get your own free key at https://developer.allora.network.
 
 It talks to two services:
 
-1. **API Gateway** — topics + network inferences (`Authorization: Bearer …`)
+1. **API Gateway** — topics, latest network inferences and inference history
+   (`Authorization: Bearer …`)
 2. **Forge Data / Atlas** — datasets + OHLCV candles (`X-API-Key: …`)
 
 **Breaking vs previous SDK:** response types are the native Forge/Atlas shapes
@@ -179,13 +180,30 @@ topic, err := client.GetTopic(72)
 if err != nil {
     log.Fatal(err)
 }
-_ = topic.LatestNetworkInference // *NetworkInference, best-effort
+_ = topic.Metadata
 
 ni, err := client.GetNetworkInference(ctx, 72)
 if err != nil {
     log.Fatal(err)
 }
 _ = ni.NetworkInferenceNormalized
+
+// Inference history, newest first, one page per call. Needs a minimum
+// account balance; below it the error matches allora.ErrInsufficientBalance.
+q := allora.HistoricalInferencesQuery{Limit: 500}
+for {
+    page, err := client.GetHistoricalInferences(ctx, 72, q)
+    if err != nil {
+        log.Fatal(err)
+    }
+    for _, row := range page.Inferences {
+        _ = row.CombinedValue // []string, one per page.Metadata.LabelNames
+    }
+    if page.Pagination.NextCursor == nil {
+        break
+    }
+    q.Cursor = *page.Pagination.NextCursor
+}
 
 for candles, err := range client.IterCandles(ctx, allora.CandleQuery{
     Ticker: "btcusd",
@@ -205,6 +223,40 @@ Also on `*apiClient`: `GetCandles`, `ListDatasets`, `FindDatasetsByTicker`.
 
 - Upshot `/v2` is removed; candles come from Atlas
 - Topic / inference / candle fields match the Forge gateway and Atlas wire formats
+- `GetNetworkInference` returns unsigned inferences only. The `WithEVMChainID` /
+  `WithEVMChainIDSlug` options and the signature fields on `NetworkInference`
+  were removed.
+
+### Gateway errors
+
+Gateway methods return errors you can test with `errors.Is` / `errors.As`.
+For non-2xx gateway responses, `*allora.APIError` (status, message, body code,
+body) is reachable with `errors.As`; local validation and transport failures can
+return other error types.
+
+| Status | Match with |
+|--------|------------|
+| 402 | `allora.ErrInsufficientBalance` |
+| 404 from `GetNetworkInference` / `GetHistoricalInferences` with body `code` `topic_not_found` | `allora.ErrTopicNotFound` |
+| 429 | `allora.ErrRateLimited`; `*allora.RateLimitError` has `RetryAfter` (valid `Retry-After` header including `0` or HTTP-date, else body `retry_after`) |
+| 401, 404 from `GetTopics`, 404 without `code` or with any other `code` | `*allora.APIError` (no gateway sentinel; `go-utils/errors` status kinds such as `errors.ErrUnauthorized` and `errors.ErrNotFound` still match with `errors.Is`) |
+| other | `*allora.APIError` (no gateway sentinel; matching `go-utils/errors` status kinds still apply) |
+
+```go
+_, err := client.GetHistoricalInferences(ctx, 72, allora.HistoricalInferencesQuery{})
+var rl *allora.RateLimitError
+switch {
+case errors.Is(err, allora.ErrInsufficientBalance):
+    // top up the account
+case errors.As(err, &rl):
+    time.Sleep(rl.RetryAfter)
+}
+```
+
+`WithDefaultBackoff` / `WithBackoff` retry 408, 429 and 5xx responses, as well
+as retryable transport errors (such as timeouts and connection resets), on
+idempotent requests (`GET`, `HEAD`, `OPTIONS`, `TRACE`). 401, 402 and 404 are
+never retried.
 
 ## API Reference
 

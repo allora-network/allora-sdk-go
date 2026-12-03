@@ -67,20 +67,29 @@ func TestBackoffRetries429(t *testing.T) {
 	require.Equal(t, int32(2), hits.Load())
 }
 
-func TestBackoffNoRetryOn400(t *testing.T) {
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(http.StatusBadRequest)
-	}))
-	defer srv.Close()
+func TestBackoffNoRetryOnCallerStatuses(t *testing.T) {
+	for _, code := range []int{
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusPaymentRequired,
+		http.StatusNotFound,
+	} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(code)
+			}))
+			defer srv.Close()
 
-	client := &http.Client{Transport: testBackoff(http.DefaultTransport)}
-	resp, err := client.Get(srv.URL)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	require.Equal(t, int32(1), hits.Load())
+			client := &http.Client{Transport: testBackoff(http.DefaultTransport)}
+			resp, err := client.Get(srv.URL)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, code, resp.StatusCode)
+			require.Equal(t, int32(1), hits.Load())
+		})
+	}
 }
 
 func TestBackoffNoRetryNonIdempotent(t *testing.T) {

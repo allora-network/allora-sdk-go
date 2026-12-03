@@ -12,27 +12,6 @@ import (
 	"github.com/brynbellomy/go-utils/errors"
 )
 
-type inferenceOptions struct {
-	evmChainID string
-}
-
-// InferenceOption configures GetNetworkInference (e.g. optional consumer signatures).
-type InferenceOption func(*inferenceOptions)
-
-// WithEVMChainID requests AlloraConsumer signatures for the given EVM chain id.
-func WithEVMChainID(chainID uint64) InferenceOption {
-	return func(o *inferenceOptions) {
-		o.evmChainID = strconv.FormatUint(chainID, 10)
-	}
-}
-
-// WithEVMChainIDSlug requests signatures using a configured chain slug (e.g. "base").
-func WithEVMChainIDSlug(slug string) InferenceOption {
-	return func(o *inferenceOptions) {
-		o.evmChainID = strings.TrimSpace(slug)
-	}
-}
-
 // LabeledValue is one label entry in a network-inference bundle.
 type LabeledValue struct {
 	LabelName string `json:"label_name"`
@@ -68,16 +47,10 @@ type NetworkInference struct {
 	NetworkInferenceNormalized              string            `json:"network_inference_normalized"`
 	TokenDecimals                           int               `json:"token_decimals"`
 	Timestamp                               int64             `json:"timestamp"`
-	Signature                               string            `json:"signature"`
 	ConfidenceIntervalPercentiles           []string          `json:"confidence_interval_percentiles"`
 	ConfidenceIntervalPercentilesNormalized []string          `json:"confidence_interval_percentiles_normalized"`
 	ConfidenceIntervalValues                []string          `json:"confidence_interval_values"`
 	ConfidenceIntervalValuesNormalized      []string          `json:"confidence_interval_values_normalized"`
-	EVMChainID                              uint64            `json:"evm_chain_id,omitempty"`
-	ConsumerAddress                         string            `json:"consumer_address,omitempty"`
-	VectorSignature                         string            `json:"vector_signature,omitempty"`
-	VectorSignaturePublic                   string            `json:"vector_signature_public,omitempty"`
-	SignatureExtraData                      string            `json:"signature_extra_data,omitempty"`
 }
 
 type gatewayTopicsResponse struct {
@@ -88,8 +61,6 @@ type gatewayTopicsResponse struct {
 }
 
 // Topic is a Forge gateway catalog entry (native wire shape).
-// LatestNetworkInference is attached client-side by GetTopic (best-effort) and
-// is not part of the gateway topics list payload.
 type Topic struct {
 	ID                     int64      `json:"id"`
 	Creator                string     `json:"creator"`
@@ -100,8 +71,6 @@ type Topic struct {
 	GroundTruthLag         int64      `json:"ground_truth_lag"`
 	WorkerSubmissionWindow int64      `json:"worker_submission_window"`
 	CreatedAt              *time.Time `json:"created_at,omitempty"`
-
-	LatestNetworkInference *NetworkInference `json:"latest_network_inference,omitempty"`
 }
 
 func (c *apiClient) GetTopics() iter.Seq2[*Topic, error] {
@@ -120,27 +89,19 @@ func (c *apiClient) GetTopics() iter.Seq2[*Topic, error] {
 	}
 }
 
-// GetTopic returns one topic from the gateway catalog and best-effort attaches
-// the latest network inference. The gateway has no single-topic route yet, so
-// this scans the catalog list. Missing ids return ErrTopicNotFound. Inference
-// failures leave LatestNetworkInference nil so catalog metadata stays
-// independently usable (inference is a separately billed route).
+// GetTopic returns one topic from the gateway catalog in a single catalog
+// request. The gateway has no single-topic route yet, so this scans the catalog
+// list. Missing ids return ErrTopicNotFound.
 func (c *apiClient) GetTopic(topicID uint64) (*Topic, error) {
 	topics, err := c.fetchTopics(context.Background())
 	if err != nil {
 		return nil, err
 	}
 	for i := range topics {
-		if uint64(topics[i].ID) != topicID {
+		if topics[i].ID < 0 || uint64(topics[i].ID) != topicID {
 			continue
 		}
 		topic := topics[i]
-		inf, err := c.GetNetworkInference(context.Background(), topicID)
-		if err != nil {
-			c.logger.Warn().Err(err).Uint64("topic_id", topicID).Msg("latest inference unavailable")
-		} else {
-			topic.LatestNetworkInference = inf
-		}
 		return &topic, nil
 	}
 	return nil, errors.Wrap(ErrTopicNotFound, "get topic", "topic_id", topicID)
@@ -158,27 +119,103 @@ func (c *apiClient) fetchTopics(ctx context.Context) ([]Topic, error) {
 	return resp.Topics, nil
 }
 
-// GetNetworkInference returns the full Forge gateway inference payload.
-func (c *apiClient) GetNetworkInference(ctx context.Context, topicID uint64, opts ...InferenceOption) (*NetworkInference, error) {
-	options := &inferenceOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	query := map[string]string{}
-	if options.evmChainID != "" {
-		query["evm_chain_id"] = options.evmChainID
-	}
-
+// GetNetworkInference returns the latest network inference for topicID.
+func (c *apiClient) GetNetworkInference(ctx context.Context, topicID uint64) (*NetworkInference, error) {
 	path := fmt.Sprintf("%s/inference/%d", c.network, topicID)
-	reqURL, err := c.gatewayURL(path, query)
+	reqURL, err := c.gatewayURL(path, nil)
 	if err != nil {
 		return nil, errors.WithMessage(err, "could not parse url")
 	}
 
 	var inf NetworkInference
-	if err := c.doJSON(ctx, "GetNetworkInference", http.MethodGet, reqURL, &inf); err != nil {
+	if err := c.doTopicJSON(ctx, "GetNetworkInference", http.MethodGet, reqURL, &inf); err != nil {
 		return nil, err
 	}
 	return &inf, nil
+}
+
+// HistoricalInferencesQuery selects one page of GetHistoricalInferences.
+// The zero value asks for the first page at the gateway's default page size.
+type HistoricalInferencesQuery struct {
+	// Limit is the page size, sent as the "limit" query param. Zero means
+	// unset and leaves it to the gateway default; a negative value is an
+	// error. The gateway caps it at its maximum.
+	Limit int
+	// Cursor is the previous page's Pagination.NextCursor, sent as the
+	// "cursor" query param. Empty starts at the newest row the gateway serves;
+	// a non-empty whitespace-only cursor is an error, and non-empty cursors
+	// are forwarded unchanged.
+	Cursor string
+}
+
+// HistoricalInference is one row of network-inference history. CombinedValue
+// and NaiveValue line up by index with HistoricalInferencesMetadata.LabelNames.
+type HistoricalInference struct {
+	TimestampUTC  time.Time `json:"timestamp_utc"`
+	HeightTx      int64     `json:"height_tx"`
+	Nonce         int64     `json:"nonce"`
+	CombinedValue []string  `json:"combined_value"`
+	NaiveValue    []string  `json:"naive_value"`
+}
+
+// HistoricalInferencesMetadata describes the topic a history page belongs to.
+type HistoricalInferencesMetadata struct {
+	Network          string   `json:"network"`
+	TopicID          int64    `json:"topic_id"`
+	LabelNames       []string `json:"label_names"`
+	OutlierResistant bool     `json:"outlier_resistant"`
+}
+
+// HistoricalInferencesPagination is the cursor state of a history page.
+// NextCursor is nil on the last page.
+type HistoricalInferencesPagination struct {
+	Limit        int     `json:"limit"`
+	NextCursor   *string `json:"next_cursor"`
+	RowsReturned int     `json:"rows_returned"`
+}
+
+// HistoricalInferences is one page from GET /{network}/historical/inference/{topic_id}.
+// Rows are ordered newest first.
+type HistoricalInferences struct {
+	Metadata   HistoricalInferencesMetadata   `json:"metadata"`
+	Inferences []HistoricalInference          `json:"inferences"`
+	Pagination HistoricalInferencesPagination `json:"pagination"`
+}
+
+// GetHistoricalInferences returns one page of past network inferences for
+// topicID. To read further back, call it again with Cursor set to the
+// returned Pagination.NextCursor until that is nil.
+//
+// The gateway requires a minimum account balance for this route; below it the
+// error matches ErrInsufficientBalance.
+func (c *apiClient) GetHistoricalInferences(
+	ctx context.Context,
+	topicID uint64,
+	q HistoricalInferencesQuery,
+) (*HistoricalInferences, error) {
+	if q.Limit < 0 {
+		return nil, errors.Errorf("limit must be positive when set (got %d)", q.Limit)
+	}
+	query := map[string]string{}
+	if q.Limit > 0 {
+		query["limit"] = strconv.Itoa(q.Limit)
+	}
+	if q.Cursor != "" {
+		if strings.TrimSpace(q.Cursor) == "" {
+			return nil, errors.New("cursor must not be blank")
+		}
+		query["cursor"] = q.Cursor
+	}
+
+	path := fmt.Sprintf("%s/historical/inference/%d", c.network, topicID)
+	reqURL, err := c.gatewayURL(path, query)
+	if err != nil {
+		return nil, errors.WithMessage(err, "could not parse url")
+	}
+
+	var page HistoricalInferences
+	if err := c.doTopicJSON(ctx, "GetHistoricalInferences", http.MethodGet, reqURL, &page); err != nil {
+		return nil, err
+	}
+	return &page, nil
 }
