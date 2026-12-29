@@ -48,8 +48,12 @@ import (
 	// Fee market module the chain runs (skip-mev/feemarket)
 	feemarkettypes "github.com/skip-mev/feemarket/x/feemarket/types"
 
-	// Allora modules
-	scheduler "github.com/allora-network/allora-chain/x/scheduler"
+	// x/scheduler has no sdk.Msg or account implementations, so there are no
+	// interfaces to register. The blank import runs the generated init functions
+	// that add its protobuf types to the gogo registry, without depending on the
+	// module's keeper. If the types package gains a RegisterInterfaces function,
+	// add it to registerFuncs below.
+	_ "github.com/allora-network/allora-chain/x/scheduler/types"
 
 	// OLD VERSIONS of MINT TRANSACTIONS
 	mintv1beta1 "github.com/allora-network/allora-chain/x/mint/api/mint/v1beta1"
@@ -80,12 +84,7 @@ var (
 )
 
 func init() {
-	// x/scheduler currently has no transaction or account implementations, but
-	// calling its registration hook keeps this registry aligned with the chain's
-	// module set as the module evolves.
-	schedulerModule := scheduler.AppModule{}
 	registerFuncs := []func(codectypes.InterfaceRegistry){
-		schedulerModule.RegisterInterfaces,
 		upgradetypes.RegisterInterfaces,
 		authtypes.RegisterInterfaces,
 		banktypes.RegisterInterfaces,
