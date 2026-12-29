@@ -172,8 +172,12 @@ func TestCodecDecodesChainAccountTypes(t *testing.T) {
 			require.NoError(t, cdc.UnpackAny(accountAny, &account))
 			require.IsType(t, tc.account, account)
 
+			// UnpackAny caches the concrete value on the Any, so use a fresh one
+			// to exercise GenesisAccount resolution through the registry.
+			genesisAccountAny := uncachedAny(t, tc.account, tc.typeURL)
+
 			var genesisAccount authtypes.GenesisAccount
-			require.NoError(t, cdc.UnpackAny(accountAny, &genesisAccount))
+			require.NoError(t, cdc.UnpackAny(genesisAccountAny, &genesisAccount))
 			require.IsType(t, tc.account, genesisAccount)
 		})
 	}
