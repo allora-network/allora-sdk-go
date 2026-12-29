@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 
+	circuittypes "cosmossdk.io/x/circuit/types"
+	evidencetypes "cosmossdk.io/x/evidence/types"
 	"cosmossdk.io/x/feegrant"
 	upgradetypes "cosmossdk.io/x/upgrade/types"
 	"github.com/brynbellomy/go-utils/errors"
@@ -15,12 +17,14 @@ import (
 	stdtypes "github.com/cosmos/cosmos-sdk/std"
 	cosmossdktypes "github.com/cosmos/cosmos-sdk/types"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	"github.com/cosmos/cosmos-sdk/x/authz"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	consensustypes "github.com/cosmos/cosmos-sdk/x/consensus/types"
 	distributiontypes "github.com/cosmos/cosmos-sdk/x/distribution/types"
 	govv1types "github.com/cosmos/cosmos-sdk/x/gov/types/v1"
 	govv1beta1types "github.com/cosmos/cosmos-sdk/x/gov/types/v1beta1"
+	paramsproposal "github.com/cosmos/cosmos-sdk/x/params/types/proposal"
 	slashingtypes "github.com/cosmos/cosmos-sdk/x/slashing/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"github.com/cosmos/gogoproto/jsonpb"
@@ -30,6 +34,10 @@ import (
 	protov2 "google.golang.org/protobuf/proto"
 
 	// IBC modules
+	icacontrollertypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/controller/types"
+	icahosttypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/host/types"
+	icatypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/types"
+	ibcfeetypes "github.com/cosmos/ibc-go/v8/modules/apps/29-fee/types"
 	ibctransfertypes "github.com/cosmos/ibc-go/v8/modules/apps/transfer/types"
 	ibcclient "github.com/cosmos/ibc-go/v8/modules/core/02-client/types"
 	ibcconnection "github.com/cosmos/ibc-go/v8/modules/core/03-connection/types"
@@ -39,6 +47,9 @@ import (
 
 	// Fee market module the chain runs (skip-mev/feemarket)
 	feemarkettypes "github.com/skip-mev/feemarket/x/feemarket/types"
+
+	// Allora modules
+	scheduler "github.com/allora-network/allora-chain/x/scheduler"
 
 	// OLD VERSIONS of MINT TRANSACTIONS
 	mintv1beta1 "github.com/allora-network/allora-chain/x/mint/api/mint/v1beta1"
@@ -69,10 +80,18 @@ var (
 )
 
 func init() {
+	// x/scheduler currently has no transaction or account implementations, but
+	// calling its registration hook keeps this registry aligned with the chain's
+	// module set as the module evolves.
+	schedulerModule := scheduler.AppModule{}
 	registerFuncs := []func(codectypes.InterfaceRegistry){
+		schedulerModule.RegisterInterfaces,
 		upgradetypes.RegisterInterfaces,
+		authtypes.RegisterInterfaces,
 		banktypes.RegisterInterfaces,
+		circuittypes.RegisterInterfaces,
 		consensustypes.RegisterInterfaces,
+		evidencetypes.RegisterInterfaces,
 		feemarkettypes.RegisterInterfaces,
 		distributiontypes.RegisterInterfaces,
 		slashingtypes.RegisterInterfaces,
@@ -81,9 +100,14 @@ func init() {
 		feegrant.RegisterInterfaces,
 		govv1types.RegisterInterfaces,
 		govv1beta1types.RegisterInterfaces,
+		paramsproposal.RegisterInterfaces,
 		stdtypes.RegisterInterfaces,
 		cosmossdktypes.RegisterInterfaces,
 		txtypes.RegisterInterfaces,
+		ibcfeetypes.RegisterInterfaces,
+		icacontrollertypes.RegisterInterfaces,
+		icahosttypes.RegisterInterfaces,
+		icatypes.RegisterInterfaces,
 		ibctransfertypes.RegisterInterfaces,
 		ibcclient.RegisterInterfaces,
 		ibcconnection.RegisterInterfaces,
