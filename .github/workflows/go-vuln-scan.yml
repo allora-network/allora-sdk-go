@@ -1,0 +1,28 @@
+# Scheduled govulncheck (DEVOP-618 — Shai-Hulud defense)
+#
+# DEVOP-619 (Go env pinning) is COVERED-BY the open PR adopting
+# .github/workflows/go-hardened.yml + go.env in this repo (PR #8). The
+# reusable hardened-install workflow sets GOPROXY/GOSUMDB/GOFLAGS for every
+# Go-invoking workflow in this repo, including this scan once PR #8 lands.
+#
+# Reusable-workflow pin is the merge commit of
+# allora-network/ci-workflows-private PR #17, which added
+# go-vuln-scan.yml. Re-pin when the reusable workflow changes.
+name: Go vulnerability scan (scheduled)
+on:
+  schedule:
+    - cron: '41 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  govulncheck:
+    uses: allora-network/ci-workflows-private/.github/workflows/go-vuln-scan.yml@e3ddce050e90ef78ceb3097404868c90bff13ded
+    with:
+      go_version: '1.26.10'
+      fail_on_findings: true
+    secrets:
+      slack_webhook_url: ${{ secrets.SLACK_SECURITY_WEBHOOK }}
