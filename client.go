@@ -3,7 +3,7 @@ package allora
 import (
 	"fmt"
 
-	butils "github.com/brynbellomy/go-utils"
+	bsync "github.com/brynbellomy/go-utils/sync"
 	ctypes "github.com/cometbft/cometbft/types"
 	"github.com/rs/zerolog"
 
@@ -18,7 +18,7 @@ import (
 type Client interface {
 	Cosmos() cosmosrpc.ClientPool
 	Tendermint() tmrpc.ClientPool
-	Subscribe(mb *butils.Mailbox[ctypes.TMEventData], query string)
+	Subscribe(mb *bsync.Mailbox[ctypes.TMEventData], query string)
 }
 
 // Client is the Allora Network client that provides access to all query services.
@@ -59,7 +59,7 @@ func NewClient(cfg *config.ClientConfig, logger zerolog.Logger) (*client, error)
 			}
 			cosmosClients = append(cosmosClients, client)
 		case config.ProtocolREST:
-			client := rest.NewRESTClient(endpoint.URL, logger)
+			client := rest.NewRESTClient(endpoint.URL, logger, rest.WithConnectionTimeout(cfg.ConnectionTimeout))
 			cosmosClients = append(cosmosClients, client)
 		case config.ProtocolTendermintRPC:
 			if endpoint.URL != "" {
@@ -100,9 +100,19 @@ func NewClient(cfg *config.ClientConfig, logger zerolog.Logger) (*client, error)
 		Str("component", "allora_client").
 		Logger()
 
+	cosmosPool := cosmosrpc.NewClientPool(cosmosClients, logger)
+	tendermintPool := tmrpc.NewClientPool(tmRPCClients, logger)
+
+	// Honor the configured per-attempt request timeout so a slow endpoint
+	// cannot cascade across the pool (see pool.ClientPoolManager).
+	if cfg.RequestTimeout > 0 {
+		cosmosPool.SetRequestTimeout(cfg.RequestTimeout)
+		tendermintPool.SetRequestTimeout(cfg.RequestTimeout)
+	}
+
 	return &client{
-		cosmosPool:     cosmosrpc.NewClientPool(cosmosClients, logger),
-		tendermintPool: tmrpc.NewClientPool(tmRPCClients, logger),
+		cosmosPool:     cosmosPool,
+		tendermintPool: tendermintPool,
 		websocketPool:  tmrpc.NewWebsocketPool(websockets),
 		logger:         logger,
 		config:         cfg,
@@ -132,7 +142,7 @@ func (c *client) Tendermint() tmrpc.ClientPool {
 	return c.tendermintPool
 }
 
-func (c *client) Subscribe(mb *butils.Mailbox[ctypes.TMEventData], query string) {
+func (c *client) Subscribe(mb *bsync.Mailbox[ctypes.TMEventData], query string) {
 	c.websocketPool.Subscribe(mb, query)
 }
 

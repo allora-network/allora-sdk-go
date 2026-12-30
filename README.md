@@ -135,6 +135,129 @@ config.Endpoints = []allora.EndpointConfig{
 }
 ```
 
+## Forge HTTP Client (Gateway + Market Data)
+
+`NewAPIClient` talks to Forge with your API key. The key is required: the SDK
+has no built-in or shared default key, and `NewAPIClient` returns an error when
+the key is empty. Get your own free key at https://developer.allora.network.
+
+It talks to two services:
+
+1. **API Gateway** — topics, latest network inferences and inference history
+   (`Authorization: Bearer …`)
+2. **Forge Data / Atlas** — datasets + OHLCV candles (`X-API-Key: …`)
+
+**Breaking vs previous SDK:** response types are the native Forge/Atlas shapes
+(no Upshot compat wrappers). Constructor also returns `(*apiClient, error)`.
+
+- Defaults: gateway `https://api.developer.allora.network`, data
+  `https://forge-data.allora.network/api`, network `mainnet`
+- Override with `WithBaseURL` / `WithDataBaseURL` / `WithNetwork` /
+  `WithHTTPClient` / `WithTimeout`
+
+```go
+client, err := allora.NewAPIClient(os.Getenv("ALLORA_API_KEY"))
+if err != nil {
+    log.Fatal(err)
+}
+
+// Optional overrides for local/stage:
+// client, err := allora.NewAPIClient(os.Getenv("ALLORA_API_KEY"),
+//     allora.WithBaseURL("http://localhost:8080"),
+//     allora.WithDataBaseURL("https://forge-data.stage.allora.run/api"),
+//     allora.WithNetwork(allora.NetworkTestnet), // default is mainnet
+// )
+
+for topic, err := range client.GetTopics() {
+    if err != nil {
+        log.Fatal(err)
+    }
+    _ = topic.ID
+    _ = topic.Metadata
+}
+
+topic, err := client.GetTopic(72)
+if err != nil {
+    log.Fatal(err)
+}
+_ = topic.Metadata
+
+ni, err := client.GetNetworkInference(ctx, 72)
+if err != nil {
+    log.Fatal(err)
+}
+_ = ni.NetworkInferenceNormalized
+
+// Inference history, newest first, one page per call. Needs a minimum
+// account balance; below it the error matches allora.ErrInsufficientBalance.
+q := allora.HistoricalInferencesQuery{Limit: 500}
+for {
+    page, err := client.GetHistoricalInferences(ctx, 72, q)
+    if err != nil {
+        log.Fatal(err)
+    }
+    for _, row := range page.Inferences {
+        _ = row.CombinedValue // []string, one per page.Metadata.LabelNames
+    }
+    if page.Pagination.NextCursor == nil {
+        break
+    }
+    q.Cursor = *page.Pagination.NextCursor
+}
+
+for candles, err := range client.IterCandles(ctx, allora.CandleQuery{
+    Ticker: "btcusd",
+    Start:  time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+    Limit:  250,
+}) {
+    if err != nil {
+        log.Fatal(err)
+    }
+    for _, candle := range candles {
+        _ = candle.Close // float64
+    }
+}
+```
+
+Also on `*apiClient`: `GetCandles`, `ListDatasets`, `FindDatasetsByTicker`.
+
+- Upshot `/v2` is removed; candles come from Atlas
+- Topic / inference / candle fields match the Forge gateway and Atlas wire formats
+- `GetNetworkInference` returns unsigned inferences only. The `WithEVMChainID` /
+  `WithEVMChainIDSlug` options and the signature fields on `NetworkInference`
+  were removed.
+
+### Gateway errors
+
+Gateway methods return errors you can test with `errors.Is` / `errors.As`.
+For non-2xx gateway responses, `*allora.APIError` (status, message, body code,
+body) is reachable with `errors.As`; local validation and transport failures can
+return other error types.
+
+| Status | Match with |
+|--------|------------|
+| 402 | `allora.ErrInsufficientBalance` |
+| 404 from `GetNetworkInference` / `GetHistoricalInferences` with body `code` `topic_not_found` | `allora.ErrTopicNotFound` |
+| 429 | `allora.ErrRateLimited`; `*allora.RateLimitError` has `RetryAfter` (valid `Retry-After` header including `0` or HTTP-date, else body `retry_after`) |
+| 401, 404 from `GetTopics`, 404 without `code` or with any other `code` | `*allora.APIError` (no gateway sentinel; `go-utils/errors` status kinds such as `errors.ErrUnauthorized` and `errors.ErrNotFound` still match with `errors.Is`) |
+| other | `*allora.APIError` (no gateway sentinel; matching `go-utils/errors` status kinds still apply) |
+
+```go
+_, err := client.GetHistoricalInferences(ctx, 72, allora.HistoricalInferencesQuery{})
+var rl *allora.RateLimitError
+switch {
+case errors.Is(err, allora.ErrInsufficientBalance):
+    // top up the account
+case errors.As(err, &rl):
+    time.Sleep(rl.RetryAfter)
+}
+```
+
+`WithDefaultBackoff` / `WithBackoff` retry 408, 429 and 5xx responses, as well
+as retryable transport errors (such as timeouts and connection resets), on
+idempotent requests (`GET`, `HEAD`, `OPTIONS`, `TRACE`). 401, 402 and 404 are
+never retried.
+
 ## API Reference
 
 ### Cosmos SDK Modules
@@ -178,7 +301,16 @@ config.Endpoints = []allora.EndpointConfig{
 
 ### Allora Modules
 
-#### Emissions Module (v9)
+#### Emissions v10 Migration Notes
+
+The SDK now targets the emissions v10 query surface. This is a breaking API update for SDK consumers, including `allora-producer` until it bumps to a compatible SDK version.
+
+- REST emissions routes now use the `/emissions/v10` prefix.
+- `GetWorkerLatestInferenceByTopicId` was renamed to `GetWorkerLatestInputInferenceByTopicId`, matching the v10 proto API and REST path `/emissions/v10/topics/{topic_id}/workers/{worker_address}/latest_input_inference`.
+- `GetOpenReputerSubmissionWindows` and `GetOpenWorkerSubmissionWindows` were added for the new v10 submission-window queries.
+- `GetNaiveInfererNetworkRegret` uses `/emissions/v10/naive_inferer_network_regret`; the v9 route segment had the typo `native_inferer_network_regret`.
+
+#### Emissions Module (v10)
 100+ query methods including:
 - `EmissionsGetParams(ctx)` - Get emissions parameters
 - `EmissionsGetTopic(ctx, topicId)` - Get topic information
@@ -253,18 +385,24 @@ if validators.Pagination.NextKey != nil {
 }
 ```
 
+## Chain compatibility
+
+The generated clients and the Go types track the allora-chain revision set by `ALLORA_CHAIN_VERSION` in the [Makefile](Makefile). The versioned `go.mod` dependency also records this revision.
+
+A node returns gRPC status `Unimplemented` when a query is not available in the node's gRPC service. For an HTTP query without a registered route, gRPC-Gateway returns HTTP 501 or 404, depending on its routing mode.
+
 ## Development
 
 ### Building
 
 ```bash
-make build
+go build ./...
 ```
 
 ### Running Tests
 
 ```bash
-make test
+go test ./...
 ```
 
 ### Linting
@@ -275,9 +413,69 @@ make lint
 
 ### Protocol Buffer Generation
 
+Install the protobuf compiler and `goimports` before generating clients:
+
 ```bash
-make proto-gen
+# protoc: pick one of
+brew install protobuf                 # macOS
+sudo apt-get install -y protobuf-compiler   # Debian/Ubuntu
+# or download a release from https://github.com/protocolbuffers/protobuf/releases
+
+go install golang.org/x/tools/cmd/goimports@latest
+export PATH="$(go env GOPATH)/bin:$PATH"
 ```
+
+`go install` writes to `$(go env GOBIN)` when that variable is set, and to
+`$(go env GOPATH)/bin` otherwise. Check that both tools are on `PATH`:
+
+```bash
+command -v protoc && command -v goimports
+```
+
+The generator stops before writing files if it cannot find `goimports`, and it
+exits non-zero if `gofmt` or `goimports` fails on the generated output.
+
+Fetch the pinned proto dependencies and regenerate all clients:
+
+```bash
+make dev
+```
+
+Each dependency is a standalone clone under `proto-deps/`. Its stamp file
+records the remote URL, the pinned revision, and the commit the checkout holds.
+A run refetches when any of those disagrees with the current configuration or
+with the checkout's `HEAD`, so an interrupted run, a manual checkout, or a
+reverted pin all repair themselves. An unchanged pin does no network work.
+
+To regenerate from checkouts that are already present, run `make codegen`.
+
+To fetch every dependency again at its configured revision, run:
+
+```bash
+make proto-deps-update
+make codegen
+```
+
+This target also creates missing checkouts on a fresh clone, and it discards
+local changes inside `proto-deps/`. It is the way to fetch a newer commit from
+`GOOGLEAPIS_VERSION=master`: ordinary `make dev` keeps an existing `master`
+stamp so an unrelated regeneration is reproducible.
+
+To build against a different revision, override the version variable. The
+override must differ from the Makefile default, or the existing stamp makes the
+run a no-op:
+
+```bash
+make ALLORA_CHAIN_VERSION=v0.16.0 dev
+```
+
+### Mock Generation
+
+```bash
+make mocks
+```
+
+`make mocks` runs the mockery version pinned in `.mise.toml` through [mise](https://mise.jdx.dev), so `mise` must be on `PATH`. CI regenerates the mocks and fails if `mocks/` differs from the committed code.
 
 ## Roadmap
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand"
 	"net"
 	"runtime"
 	"sort"
@@ -18,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/allora-network/allora-sdk-go/config"
+	"github.com/allora-network/allora-sdk-go/internal/backoff"
 	"github.com/allora-network/allora-sdk-go/metrics"
 )
 
@@ -27,18 +27,16 @@ type ClientPoolManager[T PoolParticipant] struct {
 	active, cooling          []ClientInfo[T]
 	currentIndex             int // round-robin index for load distribution
 	checkRate                time.Duration
+	requestTimeout           time.Duration
 	coolingThreshold         float64
 	minActiveStreak          int
 	startReactivatedSuccRate float64
-	rateLimitDelayIncrease   time.Duration
-	maxRateLimitDelay        time.Duration
 	logger                   zerolog.Logger
 
-	backMu     sync.Mutex
-	backoff    map[string]*backoffState
-	baseDelay  time.Duration
-	maxDelay   time.Duration
-	jitterFrac float64
+	backMu  sync.Mutex
+	backoff map[string]*backoffState
+	// failover is the delay policy for per-endpoint penalties.
+	failover backoff.Policy
 }
 
 type PoolParticipant interface {
@@ -50,26 +48,19 @@ type PoolParticipant interface {
 
 // ClientInfo wraps an Client with health tracking metadata
 type ClientInfo[T PoolParticipant] struct {
-	Client         T
-	MaxRetries     int
-	successRate    float64
-	latEWMA        float64 // exponential-weighted moving average in milliseconds
-	healthStreak   int
-	rateLimitDelay time.Duration
+	Client       T
+	MaxRetries   int
+	successRate  float64
+	latEWMA      float64 // exponential-weighted moving average in milliseconds
+	healthStreak int
 }
 
 const (
 	defaultClientCheckRate                = 10 * time.Second
+	defaultClientRequestTimeout           = 30 * time.Second
 	defaultClientCoolingThreshold         = 0.5
 	defaultClientMinActiveStreak          = 3
 	defaultClientStartReactivatedSuccRate = 0.8
-	defaultClientRateLimitDelayIncrease   = 100 * time.Millisecond
-	defaultClientMaxRateLimitDelay        = 2 * time.Second
-
-	// Backoff constants
-	defaultBaseDelay  = 100 * time.Millisecond
-	defaultMaxDelay   = 30 * time.Second
-	defaultJitterFrac = 0.1
 )
 
 type backoffState struct {
@@ -77,8 +68,17 @@ type backoffState struct {
 	until    time.Time
 }
 
-// NewClientPoolManager creates a new client pool manager with the provided clients
-func NewClientPoolManager[T PoolParticipant](clients []T, logger zerolog.Logger) *ClientPoolManager[T] {
+// NewClientPoolManager creates a pool from clients. It chooses a random start
+// by default. One optional startIndex selects the first client for workloads
+// that need a repeatable start. Negative indexes and indexes at or beyond the
+// client count panic; more than one index is also invalid.
+func NewClientPoolManager[T PoolParticipant](clients []T, logger zerolog.Logger, startIndex ...int) *ClientPoolManager[T] {
+	if len(startIndex) > 1 {
+		panic("client pool accepts at most one start index")
+	}
+	if len(startIndex) == 1 && (startIndex[0] < 0 || startIndex[0] >= len(clients)) {
+		panic("client pool start index is out of range")
+	}
 	clientInfos := make([]ClientInfo[T], len(clients))
 	for i, client := range clients {
 		clientInfos[i] = ClientInfo[T]{
@@ -88,9 +88,11 @@ func NewClientPoolManager[T PoolParticipant](clients []T, logger zerolog.Logger)
 		}
 	}
 
-	// Use random starting offset to distribute initial load
+	// An explicit start bypasses the random offset used to distribute load.
 	startOffset := 0
-	if len(clients) > 1 {
+	if len(startIndex) == 1 {
+		startOffset = startIndex[0]
+	} else if len(clients) > 1 {
 		startOffset = int(time.Now().UnixNano()) % len(clients)
 	}
 
@@ -98,18 +100,15 @@ func NewClientPoolManager[T PoolParticipant](clients []T, logger zerolog.Logger)
 		active:                   clientInfos,
 		currentIndex:             startOffset,
 		checkRate:                defaultClientCheckRate,
+		requestTimeout:           defaultClientRequestTimeout,
 		coolingThreshold:         defaultClientCoolingThreshold,
 		minActiveStreak:          defaultClientMinActiveStreak,
 		startReactivatedSuccRate: defaultClientStartReactivatedSuccRate,
-		rateLimitDelayIncrease:   defaultClientRateLimitDelayIncrease,
-		maxRateLimitDelay:        defaultClientMaxRateLimitDelay,
 		logger:                   logger.With().Str("component", "client_pool_manager").Logger(),
 
 		// Initialize backoff management
-		backoff:    make(map[string]*backoffState),
-		baseDelay:  defaultBaseDelay,
-		maxDelay:   defaultMaxDelay,
-		jitterFrac: defaultJitterFrac,
+		backoff:  make(map[string]*backoffState),
+		failover: backoff.FailoverPolicy,
 	}
 
 	cpm.sortActive()
@@ -249,39 +248,6 @@ func (cpm *ClientPoolManager[T]) ReportHealth(client T, tries int, latencyMS flo
 	} else {
 		cpm.sortCooling()
 	}
-}
-
-// UpdateRateLimitDelay increases the rate limit delay for a client
-func (cpm *ClientPoolManager[T]) UpdateRateLimitDelay(client T) {
-	cpm.mu.Lock()
-	defer cpm.mu.Unlock()
-
-	clientURL := client.GetEndpointURL()
-
-	// Check active pool
-	for i := range cpm.active {
-		if cpm.active[i].Client.GetEndpointURL() == clientURL {
-			cpm.active[i].rateLimitDelay = cpm.increaseRateLimit(cpm.active[i].rateLimitDelay)
-			return
-		}
-	}
-
-	// Check cooling pool
-	for i := range cpm.cooling {
-		if cpm.cooling[i].Client.GetEndpointURL() == clientURL {
-			cpm.cooling[i].rateLimitDelay = cpm.increaseRateLimit(cpm.cooling[i].rateLimitDelay)
-			return
-		}
-	}
-}
-
-// Helper methods (reused from NodeManager)
-func (cpm *ClientPoolManager[T]) increaseRateLimit(current time.Duration) time.Duration {
-	newDelay := current + cpm.rateLimitDelayIncrease
-	if newDelay > cpm.maxRateLimitDelay {
-		return cpm.maxRateLimitDelay
-	}
-	return newDelay
 }
 
 func (cpm *ClientPoolManager[T]) coolClientByIndex(index int) {
@@ -452,14 +418,12 @@ func (cpm *ClientPoolManager[T]) computeAndSetBackoff(clientURL string, base tim
 		fails = bs.failures // keep exponential counter
 	}
 
-	if fails > 30 { // 2^30 seconds is already over 34 years
-		fails = 30
-	}
-
-	delay := min(base*time.Duration(1<<fails), cpm.maxDelay)
-
-	jitter := float64(delay) * cpm.jitterFrac * (2*rand.Float64() - 1)
-	delay = time.Duration(float64(delay) + jitter)
+	// Callers pass base = ExpDelay(attempt) (~100ms * 2^attempt), and
+	// penalty.Delay scales it by 2^min(fails, 30) (~100ms * 2^(attempt+fails)),
+	// capped at cpm.failover.Max (30s) before jitter. backoff.Policy saturates
+	// at Max instead of overflowing.
+	penalty := backoff.Policy{Base: base, Max: cpm.failover.Max, JitterFrac: cpm.failover.JitterFrac}
+	delay := penalty.Delay(min(fails, 30))
 
 	cpm.backoff[clientURL] = &backoffState{
 		failures: fails + 1,
@@ -494,6 +458,31 @@ func (cpm *ClientPoolManager[T]) shortestBackoff() time.Duration {
 	return minDur
 }
 
+// SetRequestTimeout sets the per-attempt timeout applied to each RPC attempt
+// in ExecuteWithRetry. A non-positive value restores the default.
+func (cpm *ClientPoolManager[T]) SetRequestTimeout(d time.Duration) {
+	cpm.mu.Lock()
+	defer cpm.mu.Unlock()
+	if d <= 0 {
+		d = defaultClientRequestTimeout
+	}
+	cpm.requestTimeout = d
+}
+
+// attemptContext derives the context for a single RPC attempt. The attempt
+// deadline is the tighter of the configured per-attempt timeout and the
+// caller's remaining deadline, so caller cancellation always propagates while
+// a slow endpoint cannot consume the budget reserved for sibling attempts.
+func (cpm *ClientPoolManager[T]) attemptContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	cpm.mu.RLock()
+	timeout := cpm.requestTimeout
+	cpm.mu.RUnlock()
+	if timeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 // GetMaxRetries returns the MaxRetries value for a given client
 func (cpm *ClientPoolManager[T]) GetMaxRetries(client T) int {
 	cpm.mu.RLock()
@@ -518,38 +507,10 @@ func (cpm *ClientPoolManager[T]) GetMaxRetries(client T) int {
 	return 2 // Default fallback
 }
 
-// GetRateLimitDelay returns the current rate limit delay for a client
-func (cpm *ClientPoolManager[T]) GetRateLimitDelay(client T) time.Duration {
-	cpm.mu.RLock()
-	defer cpm.mu.RUnlock()
-
-	clientURL := client.GetEndpointURL()
-
-	// Check active pool first
-	for i := range cpm.active {
-		if cpm.active[i].Client.GetEndpointURL() == clientURL {
-			return cpm.active[i].rateLimitDelay
-		}
-	}
-
-	// Check cooling pool
-	for i := range cpm.cooling {
-		if cpm.cooling[i].Client.GetEndpointURL() == clientURL {
-			return cpm.cooling[i].rateLimitDelay
-		}
-	}
-
-	return 0
-}
-
-// ExpDelay calculates exponential delay for retry attempt i
+// ExpDelay calculates exponential delay for retry attempt i: 100ms * 2^i,
+// limited to 30s, with ±10% jitter applied after the limit.
 func (cpm *ClientPoolManager[T]) ExpDelay(attempt int) time.Duration {
-	d := float64(cpm.baseDelay) * math.Pow(2, float64(attempt))
-	if d > float64(cpm.maxDelay) {
-		d = float64(cpm.maxDelay)
-	}
-	jitter := d * cpm.jitterFrac * (2*rand.Float64() - 1)
-	return time.Duration(d + jitter)
+	return cpm.failover.Delay(attempt)
 }
 
 // GetClientWithBackoff returns a client while respecting backoff states
@@ -620,26 +581,33 @@ func ExecuteWithRetry[T PoolParticipant, Result any](
 	ctx context.Context,
 	poolManager *ClientPoolManager[T],
 	logger *zerolog.Logger,
-	operation func(client T) (Result, error),
+	operation func(ctx context.Context, client T) (Result, error),
 ) (_ Result, err error) {
 	overallStart := time.Now()
 	service, method := deriveRPCOperation()
+	var zero Result
 	maxAttempts := len(poolManager.active) + len(poolManager.cooling)
 	if maxAttempts == 0 {
-		var zero Result
 		metrics.ObserveRPCRequest("unknown", "none", service, method, "no_client_available", 0, 0)
 		metrics.ObserveRPCAttempts("unknown", service, method, "no_client_available", 0)
-		return zero, fmt.Errorf("no clients available")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return zero, ctxErr
+		}
+		return zero, fmt.Errorf("%s: no clients available", method)
 	}
 
 	var (
 		attempts     int
 		lastErr      error
+		lastEndpoint string
 		lastOutcome  = "no_client_available"
 		lastProtocol string
 	)
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return zero, ctxErr
+		}
 		aggregatedClient, available := poolManager.GetClientWithBackoff()
 		if !available {
 			if backoffDuration := poolManager.GetShortestBackoff(); backoffDuration > 0 {
@@ -673,9 +641,18 @@ func ExecuteWithRetry[T PoolParticipant, Result any](
 		lastProtocol = string(aggregatedClient.GetProtocol())
 		protocol := lastProtocol
 		endpoint := aggregatedClient.GetEndpointURL()
+		lastEndpoint = endpoint
 		attemptStart := time.Now()
 
-		result, operationErr := operation(aggregatedClient)
+		// Give each attempt its own deadline so a slow endpoint cannot burn the
+		// caller's context for the remaining endpoints. The attempt deadline is
+		// the tighter of the configured per-attempt timeout and the caller's
+		// remaining deadline, so caller cancellation still propagates.
+		attemptCtx, cancel := poolManager.attemptContext(ctx)
+		result, operationErr := func() (Result, error) {
+			defer cancel()
+			return operation(attemptCtx, aggregatedClient)
+		}()
 		attemptDuration := time.Since(attemptStart)
 
 		attemptCount := attempts
@@ -683,6 +660,37 @@ func ExecuteWithRetry[T PoolParticipant, Result any](
 			outcome := classifyAttemptError(operationErr)
 			lastOutcome = outcome
 			metrics.ObserveRPCRequest(protocol, endpoint, service, method, outcome, attemptCount, attemptDuration)
+
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return zero, ctxErr
+			}
+			switch classifyRetry(operationErr, ctx) {
+			case returnToCaller:
+				// Unimplemented is terminal: endpoints in one pool serve the
+				// same coordinated chain upgrade. The failure says nothing about
+				// endpoint health, so the pool applies no penalty.
+				metrics.ObserveRPCAttempts(protocol, service, method, outcome, attemptCount)
+				logger.Debug().
+					Err(operationErr).
+					Str("endpoint", endpoint).
+					Int("attempt", attemptCount).
+					Dur("duration", attemptDuration).
+					Msg("definitive answer from endpoint, not retrying")
+				return zero, fmt.Errorf("%s failed on %s: %w", method, endpoint, operationErr)
+
+			case failOverOnly:
+				// Pruned or lagging state and peer cancellation can differ
+				// between healthy endpoints. Try another without a penalty.
+				logger.Debug().
+					Err(operationErr).
+					Str("endpoint", endpoint).
+					Int("attempt", attemptCount).
+					Dur("duration", attemptDuration).
+					Msg("endpoint could not answer this request, trying next client without a health penalty")
+				lastErr = operationErr
+				continue
+			}
+
 			logger.Debug().
 				Err(operationErr).
 				Str("endpoint", endpoint).
@@ -693,6 +701,9 @@ func ExecuteWithRetry[T PoolParticipant, Result any](
 			poolManager.ReportHealth(aggregatedClient, attemptCount, float64(attemptDuration.Milliseconds()), false)
 			poolManager.ApplyBackoffPenalty(aggregatedClient, poolManager.ExpDelay(attempt))
 			lastErr = operationErr
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return zero, ctxErr
+			}
 			continue
 		}
 
@@ -701,6 +712,9 @@ func ExecuteWithRetry[T PoolParticipant, Result any](
 		metrics.ObserveRPCAttempts(protocol, service, method, lastOutcome, attemptCount)
 		poolManager.ReportHealth(aggregatedClient, attemptCount, float64(attemptDuration.Milliseconds()), true)
 		poolManager.ClearBackoff(aggregatedClient)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return zero, ctxErr
+		}
 
 		logger.Debug().
 			Str("endpoint", endpoint).
@@ -711,21 +725,29 @@ func ExecuteWithRetry[T PoolParticipant, Result any](
 		return result, nil
 	}
 
-	var zero Result
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return zero, ctxErr
+	}
 	if attempts == 0 {
 		metrics.ObserveRPCRequest("unknown", "none", service, method, lastOutcome, 0, time.Since(overallStart))
 		metrics.ObserveRPCAttempts("unknown", service, method, lastOutcome, 0)
-		return zero, fmt.Errorf("no clients available")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return zero, ctxErr
+		}
+		return zero, fmt.Errorf("%s: no clients available", method)
 	}
 
 	protocol := lastProtocol
 	metrics.ObserveRPCAttempts(protocol, service, method, lastOutcome, attempts)
 
 	if lastErr != nil {
-		return zero, fmt.Errorf("all clients failed, last error: %w", lastErr)
+		return zero, fmt.Errorf("%s failed on %s: %w", method, lastEndpoint, lastErr)
 	}
 
-	return zero, fmt.Errorf("no clients available")
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return zero, ctxErr
+	}
+	return zero, fmt.Errorf("%s: no clients available", method)
 }
 
 func deriveRPCOperation() (service, method string) {

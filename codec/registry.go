@@ -1,7 +1,10 @@
 package codec
 
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
+	"strings"
 
 	"cosmossdk.io/x/feegrant"
 	upgradetypes "cosmossdk.io/x/upgrade/types"
@@ -14,13 +17,17 @@ import (
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	"github.com/cosmos/cosmos-sdk/x/authz"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
+	consensustypes "github.com/cosmos/cosmos-sdk/x/consensus/types"
 	distributiontypes "github.com/cosmos/cosmos-sdk/x/distribution/types"
 	govv1types "github.com/cosmos/cosmos-sdk/x/gov/types/v1"
 	govv1beta1types "github.com/cosmos/cosmos-sdk/x/gov/types/v1beta1"
 	slashingtypes "github.com/cosmos/cosmos-sdk/x/slashing/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
+	"github.com/cosmos/gogoproto/jsonpb"
 	"github.com/cosmos/gogoproto/proto"
 	"google.golang.org/grpc/encoding"
+	"google.golang.org/protobuf/encoding/protojson"
+	protov2 "google.golang.org/protobuf/proto"
 
 	// IBC modules
 	ibctransfertypes "github.com/cosmos/ibc-go/v8/modules/apps/transfer/types"
@@ -29,6 +36,9 @@ import (
 	ibcchannel "github.com/cosmos/ibc-go/v8/modules/core/04-channel/types"
 
 	ibclightclient "github.com/cosmos/ibc-go/v8/modules/light-clients/07-tendermint"
+
+	// Fee market module the chain runs (skip-mev/feemarket)
+	feemarkettypes "github.com/skip-mev/feemarket/x/feemarket/types"
 
 	// OLD VERSIONS of MINT TRANSACTIONS
 	mintv1beta1 "github.com/allora-network/allora-chain/x/mint/api/mint/v1beta1"
@@ -48,7 +58,8 @@ import (
 	emissionsv6 "github.com/allora-network/allora-chain/x/emissions/api/emissions/v6"
 	emissionsv7 "github.com/allora-network/allora-chain/x/emissions/api/emissions/v7"
 	emissionsv8 "github.com/allora-network/allora-chain/x/emissions/api/emissions/v8"
-	emissionsv9 "github.com/allora-network/allora-chain/x/emissions/types"
+	emissionsv9 "github.com/allora-network/allora-chain/x/emissions/api/emissions/v9"
+	emissionsv10 "github.com/allora-network/allora-chain/x/emissions/types"
 )
 
 var (
@@ -61,6 +72,8 @@ func init() {
 	registerFuncs := []func(codectypes.InterfaceRegistry){
 		upgradetypes.RegisterInterfaces,
 		banktypes.RegisterInterfaces,
+		consensustypes.RegisterInterfaces,
+		feemarkettypes.RegisterInterfaces,
 		distributiontypes.RegisterInterfaces,
 		slashingtypes.RegisterInterfaces,
 		stakingtypes.RegisterInterfaces,
@@ -87,10 +100,12 @@ func init() {
 		emissionsv7.RegisterInterfaces,
 		emissionsv8.RegisterInterfaces,
 		emissionsv9.RegisterInterfaces,
+		emissionsv10.RegisterInterfaces,
 	}
 	for _, register := range registerFuncs {
 		register(registry)
 	}
+	registerV9TypedEvents()
 	cosmosCodec = cosmoscodec.NewProtoCodec(registry)
 	grpcCodec = cosmosCodec.GRPCCodec()
 }
@@ -111,38 +126,144 @@ func NewCodec() *Codec {
 	return &Codec{cosmosCodec}
 }
 
-func (c *Codec) IsTypedEvent(event *abcitypes.Event) bool {
-	concreteGoType := proto.MessageType(event.Type)
-	return concreteGoType != nil
+// untypedDecodeEvents lists event types that resolve in the proto registry but
+// cannot be decoded through their proto definition. The legacy v9
+// EventValueBundle carries `one_out_inferer_forecaster_values` as a 2-D array
+// on the wire while the pulsar-generated Go type declares it as
+// `repeated string` (the DecArray customtype is invisible to protojson), so
+// protojson rejects the nested array. Every v9 event that embeds the bundle
+// fails the same way: the network loss/inference events and the reputer
+// payload. Callers must treat these as untyped and keep the raw attribute JSON.
+// The v10 gogo types decode fine: the gogo jsonpb path honours the DecArray
+// customtype's UnmarshalJSON.
+var untypedDecodeEvents = map[string]struct{}{
+	"emissions.v9.EventNetworkLossSet":                    {},
+	"emissions.v9.EventNetworkInferences":                 {},
+	"emissions.v9.EventOutlierResistantNetworkInferences": {},
+	"emissions.v9.EventInsertReputerPayload":              {},
+	"emissions.v9.EventValueBundle":                       {},
 }
 
+// cosmos-sdk adds framing attributes as raw strings rather than JSON values.
+// The typed decoder must exclude mode because its unquoted value is invalid
+// JSON; unknown attributes are otherwise ignored.
+const (
+	attrKeyMode     = "mode"
+	attrKeyMsgIndex = "msg_index"
+)
+
+func isFramingAttr(key string) bool {
+	return key == attrKeyMode || key == attrKeyMsgIndex
+}
+
+// IsTypedEvent reports whether the event can be decoded into its registered
+// proto message. Types in untypedDecodeEvents are registered but undecodable
+// and are reported as untyped so callers fall through to raw attribute JSON.
+func (c *Codec) IsTypedEvent(event *abcitypes.Event) bool {
+	if _, undecodable := untypedDecodeEvents[event.Type]; undecodable {
+		return false
+	}
+	return proto.MessageType(event.Type) != nil
+}
+
+// ParseTypedEvent decodes an ABCI event into its registered proto message. The
+// input event is not mutated.
+//
+// It replaces cosmossdktypes.ParseTypedEvent because that path funnels every
+// message through gogoproto's jsonpb.Unmarshaler, which (gogoproto v1.7.x,
+// jsonpb/jsonpb.go ~L792) maps AllowUnknownFields onto protojson's AllowPartial
+// rather than DiscardUnknown for protov2 (pulsar) messages. The legacy
+// emissions v2–v9 events are pulsar-generated, and baseapp appends a
+// `msg_index` attribute to every event emitted while executing a tx message,
+// so every legacy typed tx event failed with `unknown field "msg_index"`.
+// Unknown attributes (msg_index and any future additions) are kept in the
+// input and ignored by the decoder on both the protov2 and gogo paths.
 func (c *Codec) ParseTypedEvent(event *abcitypes.Event) (proto.Message, error) {
 	if len(event.Attributes) == 0 {
 		return nil, errors.New("event has no attributes")
 	}
-
-	eventCopy := *event
-	if eventCopy.Attributes[len(eventCopy.Attributes)-1].Key == "mode" {
-		eventCopy.Attributes = eventCopy.Attributes[:len(eventCopy.Attributes)-1]
+	if _, undecodable := untypedDecodeEvents[event.Type]; undecodable {
+		return nil, errors.Errorf("event type %q is not typed-decodable; use ParseUntypedEvent", event.Type)
 	}
 
-	protoEvent, err := cosmossdktypes.ParseTypedEvent(eventCopy)
-	if err != nil {
-		return nil, errors.WithMessage(err, "failed to parse typed event")
+	concreteGoType := proto.MessageType(event.Type)
+	if concreteGoType == nil {
+		return nil, errors.Errorf("failed to retrieve the message of type %q", event.Type)
 	}
 
-	return protoEvent, nil
-}
+	var value reflect.Value
+	if concreteGoType.Kind() == reflect.Ptr {
+		value = reflect.New(concreteGoType.Elem())
+	} else {
+		value = reflect.Zero(concreteGoType)
+	}
+	protoMsg, ok := value.Interface().(proto.Message)
+	if !ok {
+		return nil, errors.Errorf("%q does not implement proto.Message", event.Type)
+	}
 
-func (c *Codec) ParseUntypedEvent(event *abcitypes.Event) (json.RawMessage, error) {
-	attrMap := make(map[string]string)
+	attrMap := make(map[string]json.RawMessage, len(event.Attributes))
 	for _, attr := range event.Attributes {
-		attrMap[attr.Key] = attr.Value
+		if attr.Key == attrKeyMode {
+			continue
+		}
+		// EmitTypedEvent builds attributes from a JSON object, so a typed event
+		// never carries a key twice; a duplicate means the event was corrupted
+		// upstream (e.g. a caller grafting attributes) and must not be decoded
+		// last-wins.
+		if _, dup := attrMap[attr.Key]; dup {
+			return nil, errors.Errorf("event %q has duplicate attribute key %q", event.Type, attr.Key)
+		}
+		attrMap[attr.Key] = json.RawMessage(attr.Value)
 	}
-
 	attrBytes, err := json.Marshal(attrMap)
 	if err != nil {
-		return nil, err
+		return nil, errors.WithMessage(err, "failed to marshal event attributes")
+	}
+
+	if msgV2, ok := protoMsg.(protov2.Message); ok {
+		err = protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(attrBytes, msgV2)
+	} else {
+		err = (&jsonpb.Unmarshaler{AllowUnknownFields: true}).Unmarshal(bytes.NewReader(attrBytes), protoMsg)
+	}
+	if err != nil {
+		return nil, errors.WithMessagef(err, "failed to parse typed event %q", event.Type)
+	}
+
+	return protoMsg, nil
+}
+
+// ParseUntypedEvent returns an event's attributes as a JSON object. Dotted
+// proto-message types keep valid JSON attribute values as raw JSON. Bare event
+// types and cosmos-sdk framing attributes keep their string representation.
+func (c *Codec) ParseUntypedEvent(event *abcitypes.Event) (json.RawMessage, error) {
+	if !strings.Contains(event.Type, ".") {
+		attrMap := make(map[string]string, len(event.Attributes))
+		for _, attr := range event.Attributes {
+			attrMap[attr.Key] = attr.Value
+		}
+		attrBytes, err := json.Marshal(attrMap)
+		if err != nil {
+			return nil, err
+		}
+		return attrBytes, nil
+	}
+
+	attrMap := make(map[string]json.RawMessage, len(event.Attributes))
+	for _, attr := range event.Attributes {
+		if !isFramingAttr(attr.Key) && json.Valid([]byte(attr.Value)) {
+			attrMap[attr.Key] = json.RawMessage(attr.Value)
+			continue
+		}
+		value, err := json.Marshal(attr.Value)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to marshal attribute %q", attr.Key)
+		}
+		attrMap[attr.Key] = value
+	}
+	attrBytes, err := json.Marshal(attrMap)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to marshal event attributes")
 	}
 	return attrBytes, nil
 }
@@ -180,4 +301,92 @@ func (c *Codec) ParseTxMessage(message *codectypes.Any) (proto.Message, error) {
 		return nil, errors.WithMessage(err, "failed to unpack any")
 	}
 	return msg, nil
+}
+
+var v9TypedEvents = []proto.Message{
+	&emissionsv9.EventScoresSet{},
+	&emissionsv9.EventRewardsSettled{},
+	//	&emissionsv9.EventNetworkLossSet{},  -- typed decoding currently unsupported due to use of multi-D arrays
+	//	&emissionsv9.EventNetworkInferences{},  -- typed decoding currently unsupported due to use of multi-D arrays
+	//	&emissionsv9.EventOutlierResistantNetworkInferences{},  -- typed decoding currently unsupported due to use of multi-D arrays
+	//	&emissionsv9.EventValueBundle{},  -- typed decoding currently unsupported due to use of multi-D arrays
+	&emissionsv9.EventInsertInfererPayload{},
+	&emissionsv9.EventInsertForecasterPayload{},
+	&emissionsv9.EventCreateNewTopic{},
+	&emissionsv9.EventTopicUpdated{},
+	&emissionsv9.EventAddStake{},
+	&emissionsv9.EventRemoveStake{},
+	&emissionsv9.EventRequestStakeRemoval{},
+	&emissionsv9.EventCancelStakeRemoval{},
+	&emissionsv9.EventReputerStakeUpdated{},
+	&emissionsv9.EventRewardDelegateStake{},
+	&emissionsv9.EventInsertReputerPayload{},
+	&emissionsv9.EventReputerRegistered{},
+	&emissionsv9.EventWorkerRegistered{},
+	&emissionsv9.EventNodeOwnerUpdated{},
+	&emissionsv9.EventReputerUnregistered{},
+	&emissionsv9.EventWorkerUnregistered{},
+	&emissionsv9.EventFundTopic{},
+	&emissionsv9.EventParamsSet{},
+	&emissionsv9.EventWhitelistAdminAdded{},
+	&emissionsv9.EventWhitelistAdminRemoved{},
+	&emissionsv9.EventGlobalWhitelistAdded{},
+	&emissionsv9.EventGlobalWhitelistRemoved{},
+	&emissionsv9.EventGlobalWorkerWhitelistAdded{},
+	&emissionsv9.EventGlobalWorkerWhitelistRemoved{},
+	&emissionsv9.EventGlobalReputerWhitelistAdded{},
+	&emissionsv9.EventGlobalReputerWhitelistRemoved{},
+	&emissionsv9.EventGlobalAdminWhitelistAdded{},
+	&emissionsv9.EventGlobalAdminWhitelistRemoved{},
+	&emissionsv9.EventTopicWorkerWhitelistEnabled{},
+	&emissionsv9.EventTopicWorkerWhitelistDisabled{},
+	&emissionsv9.EventTopicReputerWhitelistEnabled{},
+	&emissionsv9.EventTopicReputerWhitelistDisabled{},
+	&emissionsv9.EventTopicCreatorWhitelistAdded{},
+	&emissionsv9.EventTopicCreatorWhitelistRemoved{},
+	&emissionsv9.EventTopicWorkerWhitelistAdded{},
+	&emissionsv9.EventTopicWorkerWhitelistRemoved{},
+	&emissionsv9.EventTopicReputerWhitelistAdded{},
+	&emissionsv9.EventTopicReputerWhitelistRemoved{},
+	&emissionsv9.EventForecastTaskScoreSet{},
+	&emissionsv9.EventWorkerLastCommitSet{},
+	&emissionsv9.EventReputerLastCommitSet{},
+	&emissionsv9.EventTopicRewardsSet{},
+	&emissionsv9.EventEMAScoresSet{},
+	&emissionsv9.EventListeningCoefficientsSet{},
+	&emissionsv9.EventInfererNetworkRegretSet{},
+	&emissionsv9.EventForecasterNetworkRegretSet{},
+	&emissionsv9.EventNaiveInfererNetworkRegretSet{},
+	&emissionsv9.EventTopicInitialRegretSet{},
+	&emissionsv9.EventTopicInitialEmaScoreSet{},
+	&emissionsv9.EventRegretStdNormSet{},
+	&emissionsv9.EventInfererWeightsSet{},
+	&emissionsv9.EventForecasterWeightsSet{},
+	&emissionsv9.EventPreviousPercentageRewardToStakedReputersSet{},
+	&emissionsv9.EventPruneRecords{},
+	&emissionsv9.EventDelegateRewardShareUpdated{},
+	&emissionsv9.EventDelegateRewardDistributed{},
+	&emissionsv9.EventActiveReputersSet{},
+	&emissionsv9.EventActiveInferersSet{},
+	&emissionsv9.EventActiveForecastersSet{},
+	&emissionsv9.EventTopicStatusChanged{},
+	&emissionsv9.EventNetworkInferenceInfererWeightsSet{},
+	&emissionsv9.EventNetworkInferenceForecasterWeightsSet{},
+	&emissionsv9.EventNetworkInferenceInfererRegretsUsedSet{},
+	&emissionsv9.EventNetworkInferenceForecasterRegretsUsedSet{},
+	&emissionsv9.EventTopicWeightUpdated{},
+	&emissionsv9.EventTopicFeeRevenueDripped{},
+	&emissionsv9.EventWorkerSubmissionWindowOpened{},
+	&emissionsv9.EventWorkerSubmissionWindowClosed{},
+	&emissionsv9.EventReputerSubmissionWindowOpened{},
+	&emissionsv9.EventReputerSubmissionWindowClosed{},
+}
+
+// registerV9TypedEvents registers legacy emissions v9 typed events with the gogo proto registry.
+// The v9 pulsar-generated event code exposes descriptors but does not populate the
+// name-to-type registry used by sdk.ParseTypedEvent.
+func registerV9TypedEvents() {
+	for _, event := range v9TypedEvents {
+		proto.RegisterType(event, proto.MessageName(event))
+	}
 }
